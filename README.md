@@ -1,8 +1,8 @@
-# RDS Lead Finder
+# RDS CRM (staged implementation)
 
-Internal lead discovery tool for Rayyaan Digital Studio. Search Google Maps by category and place, see name, phone, website, rating, review count, address and Maps link in one table, save the businesses worth contacting, and export them.
+An incremental CRM upgrade of the existing RDS Lead Finder for Rayyaan Digital Studio. The Google Maps lead finder remains intact. Company/contact records, saved-lead linking, editable outreach drafts, Gmail send-only OAuth, account and business settings, WhatsApp Cloud API/webhooks, and budgeted discovery campaigns are implemented in stages. See [integration setup](INTEGRATION_SETUP.md) before deploying. Real provider connections and the full requested automation suite are **not yet verified or production-ready**.
 
-The deployed app is private: one administrator signs in with a username and password, and every data/API route requires a signed HTTP-only session cookie.
+The app remains private behind signed HTTP-only session cookies. The environment-configured admin is the owner and can add team users with server-enforced roles.
 
 - **Frontend:** React 18, Vite, Tailwind CSS, Lucide (`frontend/`)
 - **Backend:** FastAPI, SQLAlchemy 2, Alembic, PostgreSQL (`backend/`)
@@ -14,9 +14,10 @@ Google's Places policies let you store a **Place ID** indefinitely, but prohibit
 
 | What | Where it lives |
 |---|---|
-| Place ID, your notes, timestamps | PostgreSQL `leads` table (the only thing stored) |
+| Place ID, your notes, timestamps, CRM relationship IDs | PostgreSQL `leads` table |
 | Name, phone, website, rating, review count, address | Fetched live from Google when shown and not cached or written to the database |
-| Exports (CSV / Excel) | Place ID, Google Maps link, your notes |
+| Exports (CSV / Excel) | Place ID and generated Maps link, plus independently entered CRM company/contact fields, notes, status and follow-up dates where present. Live Google listing fields are not exported. |
+| CRM companies and contacts | RDS-entered or independently sourced information in separate CRM tables; Place ID may link a prospect without copying Google fields |
 
 Results are shown with Google Maps attribution, and the app includes Terms and Privacy pages. Review those pages, add the deployment operator's contact details, and re-read the [Places API policies](https://developers.google.com/maps/documentation/places/web-service/policies) and [Maps Platform Terms of Service](https://cloud.google.com/maps-platform/terms) before public deployment or volume outreach.
 
@@ -25,6 +26,14 @@ Results are shown with Google Maps attribution, and the app includes Terms and P
 - A search uses **Text Search (New)** with a field mask for the displayed lead fields. Phone, website, rating and review count are Enterprise-tier fields, so those searches bill at the Enterprise rate. Check current rates on Google's pricing page.
 - Each search fetches up to 3 pages of 20 results. Google caps a query at roughly 60 results, so split large cities by locality or category.
 - Opening or refreshing **Saved leads** makes one Place Details call per lead on the page (25 by default). Use the 25 per page default and set a budget alert in Google Cloud.
+
+## Advanced lead search
+
+Lead Finder supports country/state text, city/locality, category/keyword and radius, plus website availability, minimum/maximum Google user-rating counts, minimum/maximum star ratings, and business status. The frontend loads one Google Text Search page per click, up to three pages per query; it shows distinct candidates examined and qualifying matches. Filtering is applied to the returned candidate set, **not all businesses in an area**. See [Google's Text Search limit](https://developers.google.com/maps/documentation/places/web-service/text-search).
+
+The default business-status rule accepts only `OPERATIONAL`. “Include Temporarily Closed” accepts `OPERATIONAL` and `CLOSED_TEMPORARILY`; “All Except Permanently Closed” also includes unknown and future-opening statuses. `CLOSED_PERMANENTLY` is always excluded from normal search. An unknown status is never silently treated as operational. Missing rating/count values fail an active numeric filter, including a maximum of zero. “No Website Reported” means `websiteUri` was omitted from a successful response whose field mask requested it; it is not proof the business has no website. A present but invalid website value is classified as unknown and excluded from website-specific filters.
+
+The existing search already requested `websiteUri`, `rating`, and `userRatingCount`. This change adds `businessStatus` to Text Search and Place Details field masks. No Place Details calls are added during filtering. Google documents `businessStatus` as Pro and the existing website/rating/count fields as Enterprise, so the requested search fields remain in the Text Search Enterprise SKU; **each page is still a separate billable request**. A radius search additionally performs one location-centering Text Search request, then reuses that center for later pages. Check [current Google SKU details](https://developers.google.com/maps/billing-and-pricing/sku-details/places) and your account's pricing before volume searches. `userRatingCount` is Google's count of user ratings, not necessarily written review text.
 
 ## Setup
 
@@ -90,7 +99,9 @@ If you deploy only the FastAPI backend to Vercel, set the Vercel project's **Roo
 - `ENABLE_API_DOCS=false`
 - `CORS_ORIGINS`: the exact frontend URL, such as `https://your-frontend.vercel.app`
 
-Run `alembic upgrade head` against that `DATABASE_URL` once before using saved leads. For the supplied separate frontend project, `frontend/vercel.json` proxies `/api/*` to the production backend so authentication remains same-origin. Update that rewrite destination if the backend project domain changes.
+Run `alembic upgrade head` using a **direct, non-pooled** PostgreSQL connection before deploying these CRM routes. Revision `0007` adds account settings, consent evidence, encrypted WhatsApp integration, webhook/event records, and discovery campaigns; `0008` adds WhatsApp idempotency keys; `0009` adds optional export-provenance fields without changing saved leads. The earlier revisions were tested on an isolated Neon branch with 60 saved leads; production remains unmigrated. Back up production and test the deployment against a staging branch before rollout. For the supplied separate frontend project, `frontend/vercel.json` proxies `/api/*` to the production backend so authentication remains same-origin. Update that rewrite destination if the backend project domain changes. Set `PUBLIC_BASE_URL` to the frontend's browser-facing origin for Gmail OAuth and Meta webhook URL; see the [integration guide](INTEGRATION_SETUP.md).
+
+Saving a Maps lead creates or reuses a CRM company keyed by Place ID and opens its profile. Maps listing details are displayed live, not stored. If an independently obtained email or phone and its source/permission basis are entered on the company, the CRM creates or reuses one linked business contact with an empty person name. Opening a contact or company prepares editable email and WhatsApp drafts; nothing is sent automatically. Outbound drafts use RDS-entered company names, never a live Maps listing name. WhatsApp Cloud API sending additionally requires approved Meta templates, complete dated consent evidence, a connected integration, and explicit owner activation; it is disabled by default.
 
 ## API
 
@@ -102,13 +113,21 @@ Run `alembic upgrade head` against that `DATABASE_URL` once before using saved l
 | POST | `/api/search` | Text Search with pagination, deduped by Place ID |
 | GET | `/api/leads?limit=&offset=&q=` | Saved leads page with live details (`q` searches notes) |
 | GET | `/api/leads/ids` | Saved Place IDs |
-| POST | `/api/leads` | Save Place IDs (duplicates skipped) |
+| POST | `/api/leads` | Save Place IDs and idempotently link CRM companies/contacts |
 | PATCH / DELETE | `/api/leads/{id}` | Edit notes / remove |
 | POST | `/api/leads/bulk-delete` | Remove several |
-| POST | `/api/export` | `format` csv or xlsx, `scope` results, selected or saved |
+| POST | `/api/export` | `format` csv or xlsx; `scope` results, selected, saved, saved_selected, companies, companies_selected, contacts, or contacts_selected. Selected scopes accept matching IDs; `q` filters saved/CRM scopes. |
+| GET/POST/PATCH | `/api/crm/companies`, `/contacts`, `/deals`, `/tasks`, `/stages`, `/users` | CRM foundation with role checks |
+| GET | `/api/crm/dashboard` | Counts from persisted records |
+| GET | `/api/crm/prospects` | Saved CRM businesses with live Places details |
+| GET/POST/PATCH/DELETE | `/api/crm/templates` | Persistent email and WhatsApp templates |
+| GET/POST | `/api/crm/gmail/*`, `/api/crm/emails*` | Send-only Gmail OAuth and CRM outbound history |
+| GET/PATCH/POST/PUT | `/api/crm/settings/*` | Private profile, password, image and business settings |
+| GET/POST/PATCH | `/api/crm/whatsapp/*` | Meta configuration, approved-template sending, signed webhook and conversation history |
+| GET/POST/PATCH | `/api/crm/automation/*` | Campaigns, scheduled discovery, human prospect review and metrics |
 
 ## Known limits
-- One administrator account; this is intentionally not a multi-user system.
-- Login throttling is held in process memory. It fits the supplied single-instance deployment, not a horizontally scaled service.
+- This is a staged CRM implementation. WhatsApp code is implemented but not connected or verified against a real Meta account. Gmail reply sync, automated outreach scheduling/sending, proposal PDFs/attachments, verified profile-email changes, Calendar, quotations, agreements, projects, invoices, payments, and full cost analytics are not implemented. Scheduled discovery never sends messages.
+- Login throttling is held in process memory. A multi-instance production deployment needs a shared rate limiter.
 - Saved-lead search, filter and sort apply to the page on screen, because details are fetched per page to control cost.
 - Google can retire or change a Place ID. Those leads show "Listing no longer found on Google"; remove them or search again.

@@ -1,13 +1,15 @@
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import logging
 from pathlib import Path
+import re
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -23,8 +25,13 @@ from .auth import (
     set_session_cookie,
 )
 from .config import get_settings
+from .crm import actor, lead_manager_access, link_saved_place, router as crm_router, sales_access
+from .communications import router as communications_router
+from .account import router as account_router
+from .whatsapp import router as whatsapp_router
+from .automation import router as automation_router
 from .db import SessionLocal, get_db
-from .models import Lead
+from .models import Company, Lead
 from .places import PlacesClient, PlacesError
 from .schemas import BulkDelete, ExportRequest, LeadOut, LoginRequest, NotesUpdate, SaveRequest, SearchRequest
 
@@ -52,7 +59,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition"],
+    expose_headers=["Content-Disposition", "X-Export-Count"],
 )
 
 
@@ -95,20 +102,25 @@ def health(db: Session = Depends(get_db)):
         raise HTTPException(status_code=503, detail="Service configuration is incomplete.")
     try:
         db.execute(text("SELECT 1"))
+        db.execute(text("SELECT 1 FROM crm_pipeline_stages LIMIT 1"))
+        db.execute(text("SELECT client_request_id FROM crm_whatsapp_messages LIMIT 1"))
+        db.execute(text("SELECT 1 FROM crm_discovery_campaigns LIMIT 1"))
+        db.execute(text("SELECT 1 FROM crm_email_templates LIMIT 1"))
     except SQLAlchemyError as exc:
-        raise HTTPException(status_code=503, detail="Database is unavailable.") from exc
+        raise HTTPException(status_code=503, detail="Database is unavailable or CRM migrations are pending.") from exc
     return {"status": "ok"}
 
 
 @auth_api.post("/login")
-def login(body: LoginRequest, request: Request):
+def login(body: LoginRequest, request: Request, db: Session = Depends(get_db)):
     check_login_limit(request)
-    if not authenticate(body.username, body.password):
+    if not authenticate(body.username, body.password, db):
         record_failed_login(request)
         raise HTTPException(status_code=401, detail="Username or password is incorrect.")
     clear_failed_logins(request)
-    response = JSONResponse({"username": settings.admin_username})
-    set_session_cookie(response, create_session_token(settings.admin_username))
+    username = body.username.strip()
+    response = JSONResponse({"username": username})
+    set_session_cookie(response, create_session_token(username, db))
     return response
 
 
@@ -132,50 +144,71 @@ def status(db: Session = Depends(get_db)):
     }
 
 
-@api.post("/search")
-async def search(body: SearchRequest, client: PlacesClient = Depends(places)):
-    return await client.search(**body.model_dump())
+@api.post("/search", dependencies=[Depends(sales_access)])
+async def search(body: SearchRequest, user: dict = Depends(actor), client: PlacesClient = Depends(places)):
+    result = await client.search(**body.model_dump())
+    ids = [row["place_id"] for row in result["results"]]
+    if ids:
+        def find_companies():
+            with SessionLocal() as db:
+                stmt = select(Company.place_id, Company.id).where(Company.place_id.in_(ids))
+                if user["role"] == "sales_executive":
+                    stmt = stmt.where(Company.assigned_to == user["username"])
+                return dict(db.execute(stmt).all())
+        company_ids = await run_in_threadpool(find_companies)
+        for row in result["results"]:
+            row["company_id"] = company_ids.get(row["place_id"])
+    return result
 
 
 # ---- saved leads ---------------------------------------------------------------
 
-@api.get("/leads/ids")
-def saved_ids(db: Session = Depends(get_db)):
-    return {"place_ids": list(db.scalars(select(Lead.place_id)))}
+@api.get("/leads/ids", dependencies=[Depends(sales_access)])
+def saved_ids(user: dict = Depends(actor), db: Session = Depends(get_db)):
+    stmt = select(Lead.place_id).outerjoin(Company, Lead.company_id == Company.id)
+    if user["role"] == "sales_executive":
+        stmt = stmt.where(Company.assigned_to == user["username"])
+    return {"place_ids": list(db.scalars(stmt))}
 
 
-@api.post("/leads")
-def save_leads(body: SaveRequest, db: Session = Depends(get_db)):
+@api.post("/leads", dependencies=[Depends(sales_access)])
+def save_leads(body: SaveRequest, user: dict = Depends(actor), db: Session = Depends(get_db)):
     wanted = list(dict.fromkeys(p.strip() for p in body.place_ids if p.strip()))
-    existing = set(db.scalars(select(Lead.place_id).where(Lead.place_id.in_(wanted))))
-    new = [p for p in wanted if p not in existing]
-    for pid in new:
-        db.add(Lead(place_id=pid, notes=""))
-    try:
-        db.commit()
-    except IntegrityError:  # a parallel save won the race for the unique Place ID
-        db.rollback()
-        existing = set(db.scalars(select(Lead.place_id).where(Lead.place_id.in_(wanted))))
-        new = [p for p in wanted if p not in existing]
-        for pid in new:
-            db.add(Lead(place_id=pid, notes=""))
-        db.commit()
-    return {"added": len(new), "skipped": len(wanted) - len(new)}
+    for attempt in range(2):
+        try:
+            records = []
+            added = 0
+            for pid in wanted:
+                lead, company, contact, created = link_saved_place(db, pid, user)
+                added += int(created)
+                records.append({"place_id": pid, "lead_id": lead.id, "company_id": company.id, "contact_id": contact.id if contact else None})
+            db.commit()
+            return {"added": added, "skipped": len(wanted) - added, "records": records}
+        except IntegrityError:
+            db.rollback()
+            if attempt:
+                raise
 
 
-@api.get("/leads")
+@api.get("/leads", dependencies=[Depends(sales_access)])
 async def list_leads(
-    q: str = Query(default="", max_length=5000),
+    q: str = Query(default="", max_length=200),
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    user: dict = Depends(actor),
     client: PlacesClient = Depends(places),
 ):
     """One page of saved leads. Only this page is fetched live from Google."""
     def load():
         with SessionLocal() as db:
-            stmt = select(Lead)
+            stmt = select(Lead).outerjoin(Company, Lead.company_id == Company.id)
+            if user["role"] == "sales_executive":
+                stmt = stmt.where(Company.assigned_to == user["username"])
             if q.strip():
-                stmt = stmt.where(Lead.notes.ilike(f"%{q.strip()}%"))
+                needle = f"%{q.strip()}%"
+                stmt = stmt.where(or_(Lead.notes.ilike(needle), Company.name.ilike(needle),
+                                      Company.email.ilike(needle), Company.city.ilike(needle),
+                                      Company.tags.ilike(needle), Lead.place_id.ilike(needle)))
             total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
             rows = db.scalars(stmt.order_by(Lead.created_at.desc(), Lead.id.desc()).offset(offset).limit(limit)).all()
             return total, [LeadOut.model_validate(r).model_dump(mode="json") for r in rows]
@@ -202,7 +235,7 @@ async def list_leads(
     return {"total": total, "items": items}
 
 
-@api.patch("/leads/{lead_id}")
+@api.patch("/leads/{lead_id}", dependencies=[Depends(sales_access)])
 def update_notes(lead_id: int, body: NotesUpdate, db: Session = Depends(get_db)):
     lead = db.get(Lead, lead_id)
     if not lead:
@@ -212,7 +245,7 @@ def update_notes(lead_id: int, body: NotesUpdate, db: Session = Depends(get_db))
     return LeadOut.model_validate(lead)
 
 
-@api.delete("/leads/{lead_id}")
+@api.delete("/leads/{lead_id}", dependencies=[Depends(lead_manager_access)])
 def delete_lead(lead_id: int, db: Session = Depends(get_db)):
     lead = db.get(Lead, lead_id)
     if not lead:
@@ -222,7 +255,7 @@ def delete_lead(lead_id: int, db: Session = Depends(get_db)):
     return {"deleted": 1}
 
 
-@api.post("/leads/bulk-delete")
+@api.post("/leads/bulk-delete", dependencies=[Depends(lead_manager_access)])
 def bulk_delete(body: BulkDelete, db: Session = Depends(get_db)):
     leads = db.scalars(select(Lead).where(Lead.id.in_(body.ids))).all()
     for lead in leads:
@@ -233,35 +266,49 @@ def bulk_delete(body: BulkDelete, db: Session = Depends(get_db)):
 
 # ---- export --------------------------------------------------------------------
 
-@api.post("/export")
-def export(body: ExportRequest, db: Session = Depends(get_db)):
-    if body.scope == "saved":
-        leads = db.scalars(select(Lead).order_by(Lead.created_at.desc())).all()
-        ids = [l.place_id for l in leads]
-        notes = {l.place_id: l.notes for l in leads}
-    else:
-        ids = list(dict.fromkeys(body.place_ids))
-        if not ids:
-            raise HTTPException(400, "Nothing to export. Select leads or run a search first.")
-        saved = db.scalars(select(Lead).where(Lead.place_id.in_(ids))).all()
-        notes = {l.place_id: l.notes for l in saved}
-    if not ids:
-        raise HTTPException(400, "No saved leads to export yet.")
-    data = exporter.rows(ids, notes)
+@api.post("/export", dependencies=[Depends(sales_access)])
+def export(body: ExportRequest, user: dict = Depends(actor), db: Session = Depends(get_db)):
+    required = {
+        "results": body.place_ids, "selected": body.place_ids,
+        "saved_selected": body.lead_ids, "companies_selected": body.company_ids,
+        "contacts_selected": body.contact_ids,
+    }
+    if body.scope in required and not required[body.scope]:
+        raise HTTPException(400, "Select records or run a search before exporting.")
+    try:
+        data = exporter.collect_rows(
+            db, scope=body.scope, user=user, place_ids=body.place_ids, lead_ids=body.lead_ids,
+            company_ids=body.company_ids, contact_ids=body.contact_ids, q=body.q,
+        )
+    except ValueError as exc:
+        raise HTTPException(413, str(exc)) from exc
+    if not data:
+        raise HTTPException(400, "No matching CRM records to export.")
     if body.format == "csv":
         content, media, ext = exporter.to_csv(data), "text/csv; charset=utf-8", "csv"
     else:
         content = exporter.to_xlsx(data)
         media, ext = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx"
+    label = body.label or body.scope.replace("_", " ")
+    safe_label = re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_")[:60] or "Export"
+    day = datetime.now(timezone.utc).date().isoformat()
     return Response(
         content,
         media_type=media,
-        headers={"Content-Disposition": f'attachment; filename="rds-leads-{body.scope}.{ext}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="RDS_Leads_{safe_label}_{day}.{ext}"',
+            "X-Export-Count": str(len(data)),
+        },
     )
 
 
 app.include_router(auth_api)
 app.include_router(api)
+app.include_router(crm_router)
+app.include_router(communications_router)
+app.include_router(account_router)
+app.include_router(whatsapp_router)
+app.include_router(automation_router)
 
 
 # In production the Docker image includes the Vite build and FastAPI serves it

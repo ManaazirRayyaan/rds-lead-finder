@@ -8,7 +8,7 @@ export default function Login({ onLoggedIn, message = '' }) {
   const [password, setPassword] = useState('');
   const [state, setState] = useState({ loading: false, error: message });
 
-  useEffect(() => { document.title = 'Sign in · RDS Lead Finder'; }, []);
+  useEffect(() => { document.title = 'Sign in · RDS CRM'; }, []);
   useEffect(() => { setState((current) => ({ ...current, error: message })); }, [message]);
 
   const submit = async (event) => {
@@ -17,7 +17,7 @@ export default function Login({ onLoggedIn, message = '' }) {
     try {
       const user = await api('/api/auth/login', { method: 'POST', body: { username, password } });
       setPassword('');
-      onLoggedIn(user);
+      await onLoggedIn(user);
     } catch (error) {
       setState({ loading: false, error: error.message });
     }
@@ -29,7 +29,7 @@ export default function Login({ onLoggedIn, message = '' }) {
         <div className="mb-7 flex items-center justify-center gap-3">
           <img src={logo} alt="" className="h-11 w-11 object-contain" />
           <div className="leading-tight">
-            <div className="font-semibold tracking-tight">RDS Lead Finder</div>
+            <div className="font-semibold tracking-tight">RDS CRM</div>
             <div className="text-xs text-muted">Rayyaan Digital Studio</div>
           </div>
         </div>
@@ -39,7 +39,7 @@ export default function Login({ onLoggedIn, message = '' }) {
             <LockKeyhole size={20} />
           </div>
           <h1 className="mt-5 text-2xl font-semibold tracking-tight">Sign in</h1>
-          <p className="mt-1.5 text-sm leading-relaxed text-muted">This private workspace is available only to its administrator.</p>
+          <p className="mt-1.5 text-sm leading-relaxed text-muted">Sign in to the private Rayyaan Digital Studio workspace.</p>
 
           {state.error && (
             <div role="alert" className="mt-5 flex items-start gap-2.5 rounded-lg border border-accent/30 bg-accent/5 px-3.5 py-3 text-sm">

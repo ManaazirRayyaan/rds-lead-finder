@@ -15,6 +15,11 @@ class Settings(BaseSettings):
     session_hours: int = 12
     auth_cookie_secure: bool = False
     enable_api_docs: bool = True
+    public_base_url: str = "http://localhost:5173"
+    google_oauth_client_id: str = ""
+    google_oauth_client_secret: str = ""
+    integration_encryption_key: str = ""
+    cron_secret: str = ""
 
     @property
     def sqlalchemy_url(self) -> str:

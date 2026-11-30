@@ -8,11 +8,15 @@ from datetime import datetime, timedelta, timezone
 from secrets import token_urlsafe
 
 import jwt
-from fastapi import Cookie, HTTPException, Request, Response
+from fastapi import Cookie, Depends, HTTPException, Request, Response
 from jwt import InvalidTokenError
 from pwdlib import PasswordHash
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from .config import get_settings
+from .db import get_db
+from .models import AccountProfile, CRMUser
 
 COOKIE_NAME = "rds_session"
 ALGORITHM = "HS256"
@@ -64,28 +68,41 @@ def clear_failed_logins(request: Request) -> None:
         _failed_logins.pop(_client_key(request), None)
 
 
-def authenticate(username: str, password: str) -> bool:
+def authenticate(username: str, password: str, db: Session | None = None) -> bool:
     _configured()
     settings = get_settings()
     username_ok = hmac.compare_digest(username.strip(), settings.admin_username.strip())
+    profile = db.get(AccountProfile, settings.admin_username.strip()) if db and username_ok else None
     try:
-        password_ok = password_hash.verify(password, settings.admin_password_hash)
+        password_ok = password_hash.verify(password, (profile.password_hash_override if profile and profile.password_hash_override else settings.admin_password_hash))
     except Exception as exc:
         raise HTTPException(status_code=503, detail="The server password hash is invalid.") from exc
-    return username_ok and password_ok
+    if username_ok:
+        return password_ok
+    if db is None:
+        return False
+    user = db.scalar(select(CRMUser).where(CRMUser.username == username.strip(), CRMUser.active.is_(True)))
+    if not user:
+        return False
+    try:
+        return password_hash.verify(password, user.password_hash)
+    except Exception:
+        return False
 
 
-def create_session_token(username: str) -> str:
+def create_session_token(username: str, db: Session | None = None) -> str:
     _configured()
     settings = get_settings()
     now = datetime.now(timezone.utc)
     expires = now + timedelta(hours=max(1, min(settings.session_hours, 168)))
+    profile = db.get(AccountProfile, username) if db else None
     return jwt.encode(
         {
             "sub": username,
             "iat": now,
             "exp": expires,
             "jti": token_urlsafe(18),
+            "ver": profile.session_version if profile else 0,
             "aud": AUDIENCE,
             "iss": ISSUER,
         },
@@ -94,7 +111,7 @@ def create_session_token(username: str) -> str:
     )
 
 
-def session_username(token: str) -> str | None:
+def session_username(token: str, db: Session | None = None) -> str | None:
     settings = get_settings()
     if not settings.auth_configured:
         return None
@@ -110,15 +127,23 @@ def session_username(token: str) -> str | None:
     except InvalidTokenError:
         return None
     username = payload.get("sub")
-    if not isinstance(username, str) or not hmac.compare_digest(username, settings.admin_username.strip()):
+    if not isinstance(username, str) or not username:
         return None
+    if db:
+        profile = db.get(AccountProfile, username)
+        if payload.get("ver", 0) != (profile.session_version if profile else 0):
+            return None
     return username
 
 
-def require_user(rds_session: str = Cookie(default="", alias=COOKIE_NAME)) -> str:
-    username = session_username(rds_session)
+def require_user(rds_session: str = Cookie(default="", alias=COOKIE_NAME), db: Session = Depends(get_db)) -> str:
+    username = session_username(rds_session, db)
     if not username:
         raise HTTPException(status_code=401, detail="Sign in to continue.")
+    if not hmac.compare_digest(username, get_settings().admin_username.strip()):
+        user = db.scalar(select(CRMUser).where(CRMUser.username == username, CRMUser.active.is_(True)))
+        if not user:
+            raise HTTPException(status_code=401, detail="Sign in to continue.")
     return username
 
 

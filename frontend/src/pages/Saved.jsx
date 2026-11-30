@@ -5,9 +5,10 @@ import LeadTable from '../components/LeadTable';
 import ExportMenu from '../components/ExportMenu';
 import PageHeader from '../components/PageHeader';
 
-export default function Saved({ notify, onChanged }) {
+export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false }) {
   const [size, setSize] = useState(25);
   const [offset, setOffset] = useState(0);
+  const [query, setQuery] = useState('');
   const [data, setData] = useState({ total: 0, items: [], offset: 0, size: 25 });
   const [state, setState] = useState({ loading: true, error: '' });
   const [selected, setSelected] = useState(new Set());
@@ -17,7 +18,8 @@ export default function Saved({ notify, onChanged }) {
     const requestId = ++loadRequest.current;
     setState({ loading: true, error: '' });
     try {
-      const d = await api(`/api/leads?limit=${size}&offset=${offset}`);
+      const params = new URLSearchParams({ limit: String(size), offset: String(offset), q: query });
+      const d = await api(`/api/leads?${params}`);
       if (requestId !== loadRequest.current) return;
       if (!d.items.length && offset > 0) { setOffset(Math.max(0, offset - size)); return; }
       setData({ ...d, offset, size });
@@ -25,13 +27,14 @@ export default function Saved({ notify, onChanged }) {
     } catch (e) {
       if (requestId === loadRequest.current) setState({ loading: false, error: e.message });
     }
-  }, [size, offset]);
+  }, [size, offset, query]);
   useEffect(() => { load(); }, [load]);
 
   const rows = useMemo(() => data.items.map((it) => ({
-    key: it.place_id, id: it.id, notes: it.notes, stale: !!it.stale, error: it.error,
+    key: it.place_id, id: it.id, company_id: it.company_id, notes: it.notes, stale: !!it.stale, error: it.error,
     place_id: it.place_id, name: it.place?.name || '', phone: it.place?.phone || '', phone_tel: it.place?.phone_tel || '',
-    website: it.place?.website || '', rating: it.place?.rating ?? null, review_count: it.place?.review_count ?? null,
+    website: it.place?.website || '', website_availability: it.place?.website_availability || 'unknown',
+    rating: it.place?.rating ?? null, review_count: it.place?.review_count ?? null, business_status: it.place?.business_status || 'UNKNOWN',
     address: it.place?.address || '',
     maps_url: it.place?.maps_url || `https://www.google.com/maps/search/?api=1&query=Google&query_place_id=${encodeURIComponent(it.place_id)}`,
   })), [data]);
@@ -43,6 +46,16 @@ export default function Saved({ notify, onChanged }) {
     } catch (e) {
       notify(e.message, 'error');
       throw e;
+    }
+  };
+
+  const openOrSaveCRM = async (row) => {
+    const company = await onAddToCRM(row);
+    if (company?.id && !row.company_id) {
+      setData((current) => ({
+        ...current,
+        items: current.items.map((item) => item.place_id === row.place_id ? { ...item, company_id: company.id } : item),
+      }));
     }
   };
 
@@ -58,13 +71,15 @@ export default function Saved({ notify, onChanged }) {
     } catch (e) { notify(e.message, 'error'); }
   };
 
-  const picked = rows.filter((r) => selected.has(r.key)).map((r) => r.place_id);
+  const picked = rows.filter((r) => selected.has(r.key));
   const from = data.total ? data.offset + 1 : 0;
   const to = Math.min(data.offset + data.size, data.total);
 
   return (
     <>
       <PageHeader title="Saved leads">Your shortlist. Business details are fetched live from Google whenever this page loads.</PageHeader>
+
+      <input className="field mb-5 max-w-sm" type="search" aria-label="Filter saved leads" placeholder="Filter by CRM details or Place ID" value={query} onChange={(e) => { setQuery(e.target.value); setOffset(0); setSelected(new Set()); }} />
 
       {state.error && (
         <div role="alert" className="mb-6 flex items-start gap-3 rounded-xl border border-accent/40 bg-accent/5 px-4 py-3.5 text-sm">
@@ -84,20 +99,23 @@ export default function Saved({ notify, onChanged }) {
             loading={state.loading}
             selected={selected}
             setSelected={setSelected}
+            onAddToCRM={openOrSaveCRM}
             onNotes={saveNote}
             footer={<>Business data provided by <span translate="no" className="whitespace-nowrap font-normal">Google Maps</span>. Search, filter and sort apply to the leads on this page.</>}
             empty={null}
-            actions={<>
+            actions={(visibleRows) => <>
               <button className="btn" onClick={load} disabled={state.loading} aria-label="Refresh from Google">
                 {state.loading ? <Loader2 size={16} className="animate-spin" /> : <RefreshCw size={16} />}
               </button>
               <ExportMenu notify={notify} scopes={[
-                { label: 'All saved', scope: 'saved', count: data.total },
-                { label: 'Selected', scope: 'selected', count: picked.length, place_ids: picked },
-              ]} />
-              <button className="btn" disabled={!picked.length} onClick={removeSelected}>
+                { label: 'All CRM-filtered saved leads', scope: 'saved', count: data.total, q: query, labelHint: query ? `Saved_${query}` : 'Saved' },
+                { label: 'Shown page after live filters', scope: 'saved_selected', count: visibleRows.length, lead_ids: visibleRows.map((row) => row.id) },
+                { label: 'Selected saved leads', scope: 'saved_selected', count: picked.length, lead_ids: picked.map((row) => row.id) },
+                { label: 'All CRM contacts', scope: 'contacts' },
+              ]} note="All CRM-filtered leads includes every matching database page. Website and name controls filter/sort only the current live Google page; use Shown page to export that view. Files omit live Google listing details." />
+              {canDelete && <button className="btn" disabled={!picked.length} onClick={removeSelected}>
                 <Trash2 size={16} /> Remove{picked.length ? ` ${picked.length}` : ''}
-              </button>
+              </button>}
             </>}
           />
           <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-sm text-muted">

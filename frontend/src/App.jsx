@@ -2,18 +2,25 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, AlertCircle } from 'lucide-react';
 import { api, store } from './api';
 import Sidebar from './components/Sidebar';
+import RouteTransition from './components/RouteTransition';
 import Dashboard from './pages/Dashboard';
 import Legal from './pages/Legal';
 import Login from './pages/Login';
 import Search from './pages/Search';
 import Saved from './pages/Saved';
 import Settings from './pages/Settings';
+import CRM from './pages/CRM';
+import Communications, { TemplateLibrary } from './pages/Communications';
+import SalesAutomation from './pages/SalesAutomation';
+import { DEFAULT_SEARCH_PARAMS, normalizeSearchParams, validateSearchFilters } from './searchFilters';
 
-const ROUTES = ['dashboard', 'search', 'saved', 'settings', 'terms', 'privacy'];
-const EMPTY_PARAMS = { category: '', location: '', locality: '', keyword: '', radius_m: '' };
+const ROUTES = ['dashboard', 'search', 'saved', 'companies', 'contacts', 'pipeline', 'communications', 'templates', 'tasks', 'team', 'automation', 'settings', 'terms', 'privacy'];
 
 function useHash() {
-  const read = () => (ROUTES.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'dashboard');
+  const read = () => {
+    const path = location.hash.slice(1);
+    return ROUTES.includes(path.split('/')[0]) ? path : 'dashboard';
+  };
   const [route, setRoute] = useState(read);
   useEffect(() => {
     const on = () => setRoute(read());
@@ -42,15 +49,18 @@ function useTheme() {
 }
 
 export default function App() {
-  const route = useHash();
+  const routePath = useHash();
+  const [route, recordId] = routePath.split('/');
   const [theme, setTheme, isDark] = useTheme();
   const [auth, setAuth] = useState({ state: 'loading', username: '', message: '' });
+  const [role, setRole] = useState('');
+  const [displayName, setDisplayName] = useState('');
   const searchRequest = useRef(0);
   const mainRef = useRef(null);
   const [toast, setToast] = useState(null);
   const [savedIds, setSavedIds] = useState(new Set());
   const [status, setStatus] = useState({ state: 'loading' });
-  const [search, setSearch] = useState({ params: EMPTY_PARAMS, results: [], token: null, loading: false, error: '', done: false, selected: new Set() });
+  const [search, setSearch] = useState({ params: DEFAULT_SEARCH_PARAMS, results: [], token: null, center: null, loading: false, error: '', done: false, selected: new Set(), examinedIds: new Set(), pagesFetched: 0 });
   const [recent, setRecent] = useState(() => {
     try {
       const value = JSON.parse(store.get('rds_recent') || '[]');
@@ -60,23 +70,31 @@ export default function App() {
 
   useEffect(() => {
     const legal = route === 'terms' || route === 'privacy';
-    if (auth.state === 'unauthenticated' && !legal) document.title = 'Sign in · RDS Lead Finder';
-    else document.title = `${route === 'dashboard' ? 'Dashboard' : route[0].toUpperCase() + route.slice(1)} · RDS Lead Finder`;
+    if (auth.state === 'unauthenticated' && !legal) document.title = 'Sign in · RDS CRM';
+    else document.title = `${route === 'dashboard' ? 'Dashboard' : route[0].toUpperCase() + route.slice(1)} · RDS CRM`;
     mainRef.current?.focus({ preventScroll: true });
   }, [auth.state, route]);
 
   const notify = useCallback((message, kind = 'ok') => {
     setToast({ message, kind, id: Date.now() });
   }, []);
+  const toastId = toast?.id;
   useEffect(() => {
-    if (!toast) return;
-    const t = setTimeout(() => setToast(null), 4500);
-    return () => clearTimeout(t);
-  }, [toast]);
+    if (!toastId) return;
+    const fade = setTimeout(() => setToast((current) => current?.id === toastId ? { ...current, leaving: true } : current), 4200);
+    const clear = setTimeout(() => setToast((current) => current?.id === toastId ? null : current), 4500);
+    return () => { clearTimeout(fade); clearTimeout(clear); };
+  }, [toastId]);
 
   const checkAuth = useCallback(async () => {
     try {
       const user = await api('/api/auth/me');
+      let nextRole = '';
+      let nextDisplayName = user.username;
+      try { nextRole = (await api('/api/crm/me')).role; } catch (error) { if (error.status === 401) throw error; }
+      try { nextDisplayName = (await api('/api/crm/settings/profile')).display_name || user.username; } catch (error) { if (error.status === 401) throw error; }
+      setRole(nextRole);
+      setDisplayName(nextDisplayName);
       setAuth({ state: 'authenticated', username: user.username, message: '' });
     } catch (error) {
       setAuth({ state: 'unauthenticated', username: '', message: error.status === 401 ? '' : error.message });
@@ -91,9 +109,10 @@ export default function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const [s, ids] = await Promise.all([api('/api/status'), api('/api/leads/ids')]);
+      const s = await api('/api/status');
       setStatus({ state: 'ok', ...s });
-      setSavedIds(new Set(ids.place_ids));
+      try { const ids = await api('/api/leads/ids'); setSavedIds(new Set(ids.place_ids)); }
+      catch (e) { if (e.status !== 403) throw e; }
     } catch (e) {
       setStatus({ state: 'error', message: e.message, status: e.status });
     }
@@ -103,25 +122,43 @@ export default function App() {
   }, [auth.state, refresh]);
 
   const runSearch = useCallback(async (params, more = false) => {
+    const applied = normalizeSearchParams(params);
     const requestId = ++searchRequest.current;
-    setSearch((s) => ({ ...s, params, loading: true, error: '', ...(more ? {} : { results: [], token: null, done: false, selected: new Set() }) }));
+    const validationError = validateSearchFilters(applied);
+    if (validationError) {
+      setSearch((s) => ({ ...s, loading: false, error: validationError }));
+      return;
+    }
+    setSearch((s) => ({ ...s, params: applied, loading: true, error: '', ...(more ? {} : { results: [], token: null, center: null, done: false, selected: new Set(), examinedIds: new Set(), pagesFetched: 0 }) }));
     try {
       const data = await api('/api/search', {
         method: 'POST',
         body: {
-          category: params.category.trim(), location: params.location.trim(), locality: params.locality.trim(), keyword: params.keyword.trim(),
-          radius_m: params.radius_m ? Number(params.radius_m) : null,
+          category: applied.category.trim(), location: applied.location.trim(), locality: applied.locality.trim(),
+          state: applied.state.trim(), country: applied.country.trim(), keyword: applied.keyword.trim(),
+          radius_m: applied.radius_m ? Number(applied.radius_m) : null,
+          center_lat: more && search.center ? search.center.lat : null,
+          center_lng: more && search.center ? search.center.lng : null,
+          max_pages: 1,
           page_token: more ? search.token : null,
+          website_availability: applied.website_availability,
+          min_reviews: applied.min_reviews === '' ? null : Number(applied.min_reviews),
+          max_reviews: applied.max_reviews === '' ? null : Number(applied.max_reviews),
+          min_rating: applied.min_rating === '' ? null : Number(applied.min_rating),
+          max_rating: applied.max_rating === '' ? null : Number(applied.max_rating),
+          business_status: applied.business_status,
         },
       });
       if (requestId !== searchRequest.current) return;
       setSearch((s) => {
         const seen = new Set(more ? s.results.map((r) => r.place_id) : []);
-        const added = data.results.filter((r) => !seen.has(r.place_id));
-        return { ...s, loading: false, done: true, token: data.next_page_token, results: more ? [...s.results, ...added] : added };
+        const added = data.results.filter((r) => { if (seen.has(r.place_id)) return false; seen.add(r.place_id); return true; });
+        const examinedIds = new Set(more ? s.examinedIds : []);
+        data.candidate_place_ids.forEach((id) => examinedIds.add(id));
+        return { ...s, loading: false, done: true, token: data.next_page_token, center: data.location_center, results: more ? [...s.results, ...added] : added, examinedIds, pagesFetched: (more ? s.pagesFetched : 0) + data.pages_fetched };
       });
       if (!more) {
-        const entry = { ...params };
+        const entry = { ...applied };
         setRecent((current) => {
           const next = [entry, ...current.filter((r) => JSON.stringify(r) !== JSON.stringify(entry))].slice(0, 6);
           store.set('rds_recent', JSON.stringify(next));
@@ -132,18 +169,27 @@ export default function App() {
       if (requestId !== searchRequest.current) return;
       // A failed pagination request should not discard the results that are
       // already on screen. A brand-new failed search still returns to empty.
-      setSearch((s) => ({ ...s, loading: false, done: more && s.results.length > 0, error: e.message }));
+      setSearch((s) => ({ ...s, loading: false, done: more ? s.done : false, error: e.message }));
     }
-  }, [search.token]);
+  }, [search.token, search.center]);
+
+  const clearSearch = useCallback(() => {
+    ++searchRequest.current;
+    setSearch({ params: DEFAULT_SEARCH_PARAMS, results: [], token: null, center: null, loading: false, error: '', done: false, selected: new Set(), examinedIds: new Set(), pagesFetched: 0 });
+  }, []);
 
   const saveLeads = useCallback(async (ids) => {
     try {
       let added = 0, skipped = 0;
+      const records = [];
       for (let i = 0; i < ids.length; i += 200) {
         const r = await api('/api/leads', { method: 'POST', body: { place_ids: ids.slice(i, i + 200) } });
         added += r.added; skipped += r.skipped;
+        records.push(...(r.records || []));
       }
       notify(skipped ? `Saved ${added} new leads. ${skipped} were already saved.` : `Saved ${added} lead${added === 1 ? '' : 's'}.`);
+      const companiesByPlace = new Map(records.map((record) => [record.place_id, record.company_id]));
+      setSearch((current) => ({ ...current, results: current.results.map((row) => companiesByPlace.has(row.place_id) ? { ...row, company_id: companiesByPlace.get(row.place_id) } : row) }));
       await refresh();
     } catch (e) { notify(e.message, 'error'); }
   }, [notify, refresh]);
@@ -151,7 +197,13 @@ export default function App() {
   const go = (r) => { location.hash = r; };
   const rerun = (params) => { go('search'); runSearch(params); };
 
-  const loggedIn = (user) => {
+  const loggedIn = async (user) => {
+    let nextRole = '';
+    let nextDisplayName = user.username;
+    try { nextRole = (await api('/api/crm/me')).role; } catch (error) { if (error.status === 401) throw error; }
+    try { nextDisplayName = (await api('/api/crm/settings/profile')).display_name || user.username; } catch (error) { if (error.status === 401) throw error; }
+    setRole(nextRole);
+    setDisplayName(nextDisplayName);
     setAuth({ state: 'authenticated', username: user.username, message: '' });
     location.hash = 'dashboard';
   };
@@ -159,10 +211,28 @@ export default function App() {
   const logout = async () => {
     try { await api('/api/auth/logout', { method: 'POST' }); } catch { /* clear local state even if the server is unavailable */ }
     setAuth({ state: 'unauthenticated', username: '', message: 'You have signed out.' });
+    setRole('');
+    setDisplayName('');
     setStatus({ state: 'loading' });
     setSavedIds(new Set());
-    setSearch((current) => ({ ...current, results: [], token: null, done: false, selected: new Set() }));
+    clearSearch();
     location.hash = 'dashboard';
+  };
+
+  const addToCRM = async (row) => {
+    try {
+      if (row.company_id) {
+        await api(`/api/crm/companies/${row.company_id}?include_live=false`);
+        go(`companies/${row.company_id}`);
+        return { id: row.company_id };
+      }
+      const company = await api('/api/crm/companies/from-place', { method: 'POST', body: { place_id: row.place_id } });
+      setSearch((current) => ({ ...current, results: current.results.map((item) => item.place_id === row.place_id ? { ...item, company_id: company.id } : item) }));
+      setSavedIds((previous) => new Set([...previous, row.place_id]));
+      notify('Business added to RDS CRM successfully.');
+      await refresh();
+      return company;
+    } catch (e) { notify(e.message, 'error'); throw e; }
   };
 
   if (auth.state === 'loading') {
@@ -184,25 +254,31 @@ export default function App() {
   }
 
   return (
-    <div className="flex h-full flex-col md:flex-row">
-      <Sidebar route={route} setTheme={setTheme} isDark={isDark} onLogout={logout} />
-      <main ref={mainRef} tabIndex={-1} className="min-w-0 flex-1 overflow-y-auto pb-20 outline-none md:pb-0">
-        <div className="mx-auto max-w-[1280px] px-5 py-8 md:px-10 md:py-10">
+    <div className="app-shell flex h-dvh min-w-0 flex-col overflow-hidden md:flex-row">
+      <Sidebar route={route} role={role} displayName={displayName || auth.username} setTheme={setTheme} isDark={isDark} onLogout={logout} />
+      <main ref={mainRef} tabIndex={-1} className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto outline-none">
+        <div className="mx-auto w-full max-w-[1440px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
+          <RouteTransition routeKey={routePath}>
           {route === 'dashboard' && <Dashboard status={status} search={search} recent={recent} onRerun={rerun} go={go} />}
-          {route === 'search' && <Search search={search} setSearch={setSearch} runSearch={runSearch} savedIds={savedIds} saveLeads={saveLeads} notify={notify} />}
-          {route === 'saved' && <Saved notify={notify} onChanged={refresh} />}
-          {route === 'settings' && <Settings status={status} theme={theme} setTheme={setTheme} username={auth.username} onLogout={logout} />}
+          {route === 'search' && <Search search={search} setSearch={setSearch} runSearch={runSearch} clearSearch={clearSearch} savedIds={savedIds} saveLeads={saveLeads} notify={notify} onAddToCRM={addToCRM} />}
+          {route === 'saved' && <Saved notify={notify} onChanged={refresh} onAddToCRM={addToCRM} canDelete={['owner', 'sales_manager'].includes(role)} />}
+          {['companies', 'contacts', 'pipeline', 'tasks', 'team'].includes(route) && <CRM section={route} recordId={recordId} notify={notify} role={role} username={auth.username} />}
+          {route === 'communications' && <Communications notify={notify} role={role} />}
+          {route === 'templates' && <TemplateLibrary notify={notify} role={role} />}
+          {route === 'automation' && <SalesAutomation notify={notify} role={role} />}
+          {route === 'settings' && <Settings section={recordId} status={status} theme={theme} setTheme={setTheme} username={auth.username} role={role} onLogout={logout} onProfileChanged={setDisplayName} />}
           {route === 'terms' && <Legal type="terms" />}
           {route === 'privacy' && <Legal type="privacy" />}
-          <footer className="mt-14 flex gap-4 border-t border-line pt-5 text-xs text-muted">
+          </RouteTransition>
+          <footer className="mt-14 flex flex-wrap gap-4 border-t border-line pt-5 text-xs text-muted">
             <a href="#terms" className="hover:text-ink hover:underline">Terms of use</a>
             <a href="#privacy" className="hover:text-ink hover:underline">Privacy policy</a>
           </footer>
         </div>
       </main>
-      <div aria-live="polite" className="pointer-events-none fixed inset-x-0 bottom-20 z-50 flex justify-center px-4 md:bottom-6">
+      <div aria-live="polite" className="pointer-events-none fixed inset-x-0 bottom-6 z-50 flex justify-center px-4">
         {toast && (
-          <div key={toast.id} className="pointer-events-auto flex max-w-md items-start gap-2.5 rounded-xl border border-line bg-surface px-4 py-3 text-sm shadow-lg">
+          <div key={toast.id} className={`${toast.leaving ? 'toast-exit' : 'toast-enter'} pointer-events-auto flex w-full max-w-md items-start gap-2.5 rounded-xl border border-line bg-surface px-4 py-3 text-sm shadow-lg`}>
             {toast.kind === 'error' ? <AlertCircle size={18} className="mt-0.5 shrink-0 text-accent" /> : <CheckCircle2 size={18} className="mt-0.5 shrink-0 text-accent" />}
             <span>{toast.message}</span>
           </div>

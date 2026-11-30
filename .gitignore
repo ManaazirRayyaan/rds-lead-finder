@@ -21,3 +21,7 @@ frontend/dist/
 .DS_Store
 .idea/
 .vscode/
+backend/.vercel/
+frontend/.vercel/
+.vercel/
+.vercel

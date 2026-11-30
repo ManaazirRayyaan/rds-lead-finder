@@ -4,15 +4,18 @@ The fake only exists here, to prove the request shape and parsing. The app itsel
 never uses mock data.
 """
 import io
+import csv
 import json
 import os
 import tempfile
+from datetime import datetime, timezone
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
 from openpyxl import load_workbook
 from pwdlib import PasswordHash
-from sqlalchemy import delete
+from sqlalchemy import create_engine, delete, func, select
 from sqlalchemy.exc import OperationalError
 
 tmp = tempfile.mkdtemp()
@@ -30,21 +33,38 @@ from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app.export import rows, to_csv, to_xlsx  # noqa: E402
+from app.export import COLUMNS, to_csv, to_xlsx  # noqa: E402
 from app.db import SessionLocal, get_db  # noqa: E402
 from app.main import app  # noqa: E402
-from app.models import Lead  # noqa: E402
-from app.places import CENTER_MASK, DETAILS_MASK, SEARCH_MASK, PlacesClient, maps_link  # noqa: E402
+from app.models import AccountProfile, Activity, AutomationSettings, BusinessSettings, Company, Contact, CRMTask, CRMUser, Deal, DiscoveredProspect, DiscoveryCampaign, DiscoveryRun, EmailMessage, GmailConnection, Lead, WhatsAppIntegration, WhatsAppMessage, WhatsAppWebhookEvent  # noqa: E402
+from app.places import CENTER_MASK, DETAILS_MASK, SEARCH_MASK, PlacesClient, maps_link, normalize  # noqa: E402
+from app.config import get_settings  # noqa: E402
+from app import communications  # noqa: E402
+from app import whatsapp  # noqa: E402
+from cryptography.fernet import Fernet  # noqa: E402
+import hashlib  # noqa: E402
+import hmac  # noqa: E402
 
 PLACES = {
     "A1": {"id": "A1", "displayName": {"text": "Smile Dental"}, "formattedAddress": "HSR Layout, Bengaluru",
+           "primaryTypeDisplayName": {"text": "Dental clinic"}, "addressComponents": [{"longText": "Bengaluru", "types": ["locality"]}, {"longText": "India", "types": ["country"]}],
            "nationalPhoneNumber": "080 1234 5678", "internationalPhoneNumber": "+91 80 1234 5678",
            "websiteUri": "https://smile.example", "rating": 4.6, "userRatingCount": 1234,
-           "googleMapsUri": "https://maps.google.com/?cid=1"},
-    "B2": {"id": "B2", "displayName": {"text": "Care Clinic"}, "formattedAddress": "Sector 2, Bengaluru"},
+           "businessStatus": "OPERATIONAL", "googleMapsUri": "https://maps.google.com/?cid=1"},
+    "B2": {"id": "B2", "displayName": {"text": "Care Clinic"}, "formattedAddress": "Sector 2, Bengaluru", "businessStatus": "OPERATIONAL"},
     "C3": {"id": "C3", "displayName": {"text": "Bright Teeth"}, "formattedAddress": "Sector 7, Bengaluru",
-           "nationalPhoneNumber": "099 000 1111"},
+           "nationalPhoneNumber": "099 000 1111", "businessStatus": "OPERATIONAL"},
 }
+FILTER_PLACES = [
+    {"id": "F1", "displayName": {"text": "No-site high reviews"}, "businessStatus": "OPERATIONAL", "rating": 4.5, "userRatingCount": 75},
+    {"id": "F2", "displayName": {"text": "Site low reviews"}, "websiteUri": "https://site.example", "businessStatus": "OPERATIONAL", "rating": 3.5, "userRatingCount": 10},
+    {"id": "F3", "displayName": {"text": "Temporary"}, "businessStatus": "CLOSED_TEMPORARILY", "rating": 4.0, "userRatingCount": 50},
+    {"id": "F4", "displayName": {"text": "Permanent"}, "businessStatus": "CLOSED_PERMANENTLY", "rating": 5.0, "userRatingCount": 500},
+    {"id": "F5", "displayName": {"text": "Unknown status"}, "rating": 4.8, "userRatingCount": 100},
+    {"id": "F6", "displayName": {"text": "Invalid website field"}, "websiteUri": None, "businessStatus": "OPERATIONAL", "rating": 4.0, "userRatingCount": 100},
+    {"id": "F7", "displayName": {"text": "Zero reviews"}, "businessStatus": "OPERATIONAL", "userRatingCount": 0},
+    {"id": "F8", "displayName": {"text": "Future"}, "businessStatus": "FUTURE_OPENING", "rating": 4.2, "userRatingCount": 25},
+]
 calls = []
 urls = []
 
@@ -58,13 +78,19 @@ def google(request: httpx.Request) -> httpx.Response:
         if mask == CENTER_MASK:
             return httpx.Response(200, json={"places": [{"location": {"latitude": 12.9, "longitude": 77.6}}]})
         assert mask == SEARCH_MASK
-        assert "places.rating" in mask and "places.userRatingCount" in mask
+        assert "places.rating" in mask and "places.userRatingCount" in mask and "places.businessStatus" in mask
+        if "Quota Fixture" in body["textQuery"]:
+            return httpx.Response(429, json={"error": {"message": "quota limit"}})
+        if "Filter Fixture" in body["textQuery"]:
+            if body.get("pageToken") == "FILTER_PAGE_2":
+                return httpx.Response(200, json={"places": [FILTER_PLACES[0], *FILTER_PLACES[4:]]})
+            return httpx.Response(200, json={"places": FILTER_PLACES[:4], "nextPageToken": "FILTER_PAGE_2"})
         if body.get("pageToken") == "T2":
             return httpx.Response(200, json={"places": [PLACES["A1"], PLACES["C3"]]})
         return httpx.Response(200, json={"places": [PLACES["A1"], PLACES["B2"]], "nextPageToken": "T2"})
     pid = request.url.path.rsplit("/", 1)[-1]
     assert mask == DETAILS_MASK
-    assert "rating" in mask and "userRatingCount" in mask
+    assert "rating" in mask and "userRatingCount" in mask and "businessStatus" in mask
     urls.append(str(request.url))
     if pid == "ERR":
         return httpx.Response(500, json={"error": {"message": "temporary failure"}})
@@ -90,6 +116,8 @@ def clean_state(client):
     urls.clear()
     client.cookies.clear()
     with SessionLocal() as db:
+        for model in (WhatsAppWebhookEvent, WhatsAppMessage, DiscoveredProspect, DiscoveryRun, DiscoveryCampaign, AutomationSettings, EmailMessage, GmailConnection, WhatsAppIntegration, Activity, CRMTask, Deal, Contact, Company, CRMUser, AccountProfile, BusinessSettings):
+            db.execute(delete(model))
         db.execute(delete(Lead))
         db.commit()
     yield
@@ -139,11 +167,95 @@ def test_radius_uses_rectangle(logged_in):
     assert "locationRestriction" in calls[-1] and calls[-1]["textQuery"] == "Gyms"
 
 
+def test_radius_pagination_reuses_center_without_extra_lookup(logged_in):
+    first = logged_in.post("/api/search", json={"category": "Gyms", "location": "Bengaluru", "radius_m": 2000, "max_pages": 1}).json()
+    assert first["location_center"] == {"lat": 12.9, "lng": 77.6}
+    before = len(calls)
+    second = logged_in.post("/api/search", json={"category": "Gyms", "location": "Bengaluru", "radius_m": 2000, "max_pages": 1, "page_token": first["next_page_token"], "center_lat": first["location_center"]["lat"], "center_lng": first["location_center"]["lng"]})
+    assert second.status_code == 200
+    assert len(calls) == before + 1
+    assert calls[-1]["locationRestriction"] == calls[-2]["locationRestriction"]
+
+
 def test_request_validation(logged_in):
     client = logged_in
     assert client.post("/api/search", json={"category": "  ", "location": "Bengaluru"}).status_code == 422
     assert client.get("/api/leads?offset=-1").status_code == 422
     assert client.post("/api/leads", json={"place_ids": [" "]}).status_code == 422
+
+
+def _filtered(client, **filters):
+    response = client.post("/api/search", json={"category": "Filter Fixture", "location": "Bengaluru", **filters})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_website_filter_uses_reported_field_and_excludes_unknown(logged_in):
+    no_site = _filtered(logged_in, website_availability="no_website")
+    assert [r["place_id"] for r in no_site["results"]] == ["F1", "F7"]
+    assert all(r["website_availability"] == "no_website_reported" for r in no_site["results"])
+    with_site = _filtered(logged_in, website_availability="has_website")
+    assert [r["place_id"] for r in with_site["results"]] == ["F2"]
+    assert no_site["candidates_examined"] == 8 and no_site["matched_count"] == 2
+    assert len(no_site["candidate_place_ids"]) == 8 and no_site["pages_fetched"] == 2
+    assert not urls  # Search uses fields already returned by Text Search, not Place Details.
+    assert normalize({"id": "x"})["website_availability"] == "unknown"
+    assert normalize({"id": "x"}, website_requested=True)["website_availability"] == "no_website_reported"
+    assert normalize({"id": "x", "websiteUri": None}, website_requested=True)["website_availability"] == "unknown"
+
+
+def test_review_and_rating_ranges_are_inclusive_and_missing_values_do_not_match(logged_in):
+    assert [r["place_id"] for r in _filtered(logged_in, min_reviews=50)["results"]] == ["F1", "F6"]
+    assert [r["place_id"] for r in _filtered(logged_in, max_reviews=10)["results"]] == ["F2", "F7"]
+    assert [r["place_id"] for r in _filtered(logged_in, min_rating=4.0)["results"]] == ["F1", "F6"]
+    assert [r["place_id"] for r in _filtered(logged_in, max_rating=4.0)["results"]] == ["F2", "F6"]
+    combined = _filtered(logged_in, website_availability="no_website", min_reviews=50, max_reviews=100, min_rating=4.0, max_rating=4.5)
+    assert [r["place_id"] for r in combined["results"]] == ["F1"]
+    assert [r["place_id"] for r in _filtered(logged_in, website_availability="no_website", max_reviews=0)["results"]] == ["F7"]
+    assert _filtered(logged_in, min_rating=5)["results"] == []
+    _filtered(logged_in, min_rating=4.6)
+    assert calls[-2]["minRating"] == 4.5
+
+
+def test_business_status_modes_and_missing_status(logged_in):
+    operational = _filtered(logged_in)
+    assert [r["place_id"] for r in operational["results"]] == ["F1", "F2", "F6", "F7"]
+    temporary = _filtered(logged_in, business_status="include_temporary")
+    assert [r["place_id"] for r in temporary["results"]] == ["F1", "F2", "F3", "F6", "F7"]
+    all_except_permanent = _filtered(logged_in, business_status="all")
+    assert [r["place_id"] for r in all_except_permanent["results"]] == ["F1", "F2", "F3", "F5", "F6", "F7", "F8"]
+    assert next(r for r in all_except_permanent["results"] if r["place_id"] == "F5")["business_status"] == "UNKNOWN"
+    assert next(r for r in all_except_permanent["results"] if r["place_id"] == "F6")["website_availability"] == "unknown"
+
+
+def test_filter_validation_pagination_and_quota_errors(logged_in):
+    base = {"category": "Filter Fixture", "location": "Bengaluru"}
+    for invalid in (
+        {"min_reviews": 51, "max_reviews": 50}, {"min_rating": 4.6, "max_rating": 4.5},
+        {"min_reviews": -1}, {"max_rating": 5.1}, {"website_availability": "none"},
+    ):
+        assert logged_in.post("/api/search", json={**base, **invalid}).status_code == 422
+    first = _filtered(logged_in, max_pages=1)
+    assert first["next_page_token"] == "FILTER_PAGE_2"
+    assert first["candidates_examined"] == 4 and first["matched_count"] == 2
+    second = _filtered(logged_in, max_pages=1, page_token=first["next_page_token"])
+    assert second["candidates_examined"] == 5 and second["matched_count"] == 3
+    assert second["next_page_token"] is None
+    quota = logged_in.post("/api/search", json={"category": "Quota Fixture", "location": "Bengaluru"})
+    assert quota.status_code == 429 and "quota" in quota.json()["detail"].lower()
+
+
+def test_filtered_prospect_can_be_saved_and_linked_to_crm(logged_in):
+    result = _filtered(logged_in, website_availability="no_website", min_reviews=50, max_reviews=100, min_rating=4.0)
+    ids = [item["place_id"] for item in result["results"]]
+    assert ids == ["F1"]
+    assert result["results"][0]["company_id"] is None
+    saved = logged_in.post("/api/leads", json={"place_ids": ids}).json()
+    assert saved["added"] == 1 and saved["skipped"] == 0 and saved["records"][0]["company_id"]
+    assert _filtered(logged_in, website_availability="no_website", min_reviews=50, max_reviews=100, min_rating=4.0)["results"][0]["company_id"] == saved["records"][0]["company_id"]
+    linked = logged_in.post("/api/crm/companies/from-place", json={"place_id": ids[0]})
+    assert linked.status_code == 201 and linked.json()["place_id"] == "F1"
+    assert linked.json()["name"] == ""  # Google content was not copied to permanent CRM storage.
 
 
 def test_database_errors_are_reported_as_service_unavailable(logged_in):
@@ -165,8 +277,11 @@ def test_database_errors_are_reported_as_service_unavailable(logged_in):
 
 def test_save_dedupe_notes_list_export_delete(logged_in):
     client = logged_in
-    assert client.post("/api/leads", json={"place_ids": ["A1", "B2", "A1"]}).json() == {"added": 2, "skipped": 0}
-    assert client.post("/api/leads", json={"place_ids": ["A1", "C3"]}).json() == {"added": 1, "skipped": 1}
+    first_save = client.post("/api/leads", json={"place_ids": ["A1", "B2", "A1"]}).json()
+    second_save = client.post("/api/leads", json={"place_ids": ["A1", "C3"]}).json()
+    assert (first_save["added"], first_save["skipped"]) == (2, 0)
+    assert (second_save["added"], second_save["skipped"]) == (1, 1)
+    assert len(first_save["records"]) == 2 and first_save["records"][0]["company_id"] == second_save["records"][0]["company_id"]
     listing = client.get("/api/leads").json()
     assert listing["total"] == 3
     first = listing["items"][0]
@@ -177,13 +292,15 @@ def test_save_dedupe_notes_list_export_delete(logged_in):
     assert client.get("/api/leads?q=monday").json()["total"] == 1
 
     csv_r = client.post("/api/export", json={"format": "csv", "scope": "saved"})
-    text = csv_r.content.decode("utf-8-sig")
-    assert text.splitlines()[0] == "Place ID,Google Maps Link,Notes"
-    assert "call Monday" in text and "Smile" not in text  # Google fields are never exported
+    exported = list(csv.DictReader(io.StringIO(csv_r.content.decode("utf-8-sig"))))
+    assert list(exported[0]) == COLUMNS
+    assert any(row["Lead Notes"] == "call Monday" for row in exported)
+    assert all(not row["Business Name"] and not row["Rating (independent source)"] for row in exported)
+    assert csv_r.headers["x-export-count"] == "3"
 
     x = client.post("/api/export", json={"format": "xlsx", "scope": "selected", "place_ids": ["A1"]})
     ws = load_workbook(io.BytesIO(x.content)).active
-    assert [c.value for c in ws[1]] == ["Place ID", "Google Maps Link", "Notes"] and ws.max_row == 2
+    assert [c.value for c in ws[1]] == COLUMNS and ws.max_row == 2
 
     assert client.post("/api/export", json={"format": "csv", "scope": "selected"}).status_code == 400
     ids = [i["id"] for i in listing["items"]]
@@ -223,11 +340,545 @@ def test_place_id_path_is_encoded_and_bad_google_json_is_reported(logged_in):
 
 
 def test_exports_neutralize_spreadsheet_formulas_and_encode_links():
-    data = rows(["=2+2"], {"=2+2": "@SUM(1,1)"})
+    data = [{"Google Place ID": "=2+2", "Google Maps URL": maps_link("=2+2"), "Lead Notes": "@SUM(1,1)", "Business Phone Number": "012345"}]
     csv_text = to_csv(data).decode("utf-8-sig")
     assert "'=2+2" in csv_text and "'@SUM(1,1)" in csv_text
+    assert "'012345" in csv_text
 
     sheet = load_workbook(io.BytesIO(to_xlsx(data))).active
-    assert sheet.cell(2, 1).data_type == "s"
-    assert sheet.cell(2, 3).data_type == "s"
+    assert sheet.cell(2, COLUMNS.index("Google Place ID") + 1).data_type == "s"
+    assert sheet.cell(2, COLUMNS.index("Lead Notes") + 1).data_type == "s"
     assert maps_link("a/b+c").endswith("query_place_id=a%2Fb%2Bc")
+
+
+def _export_csv(client, **payload):
+    response = client.post("/api/export", json={"format": "csv", **payload})
+    assert response.status_code == 200, response.text
+    assert response.content.startswith(b"\xef\xbb\xbf")
+    return list(csv.DictReader(io.StringIO(response.content.decode("utf-8-sig")))), response
+
+
+def test_saved_export_joins_independent_company_and_multiple_contacts(logged_in):
+    client = logged_in
+    linked = client.post("/api/leads", json={"place_ids": ["A1"]}).json()["records"][0]
+    company_id = linked["company_id"]
+    company_name = 'Al Noor, "Dental"\nStudio'
+    changed = client.patch(f"/api/crm/companies/{company_id}", json={
+        "name": company_name, "industry": "Healthcare", "website": "https://independent.example",
+        "email": "office@independent.example", "phone": "0123456789",
+        "contact_data_source": "Provided by the business for CRM use", "address": "12 Main Street",
+        "profile_data_source": "RDS onboarding questionnaire", "category": "Dental clinic",
+        "website_status": "listed", "rating": 4.2, "reviews_count": 35,
+        "operating_status": "OPERATIONAL", "metrics_data_source": "RDS licensed customer survey",
+        "city": "Dubai", "state": "Dubai", "country": "UAE", "tags": "priority, dental",
+        "notes": "Company-owned note",
+    })
+    assert changed.status_code == 200, changed.text
+    one = client.post("/api/crm/contacts", json={"company_id": company_id, "first_name": "Léa", "last_name": "Khan", "email": "lea@independent.example", "phone": "+971 50 123 4567", "job_title": "Owner", "notes": "Call after 2pm", "data_source": "Customer-provided contact card"}).json()
+    two = client.post("/api/crm/contacts", json={"company_id": company_id, "first_name": "Omar", "phone": "+971 50 000 0002"}).json()
+    client.patch(f"/api/leads/{linked['lead_id']}", json={"notes": "Follow up, Thursday\nnext week"})
+    with SessionLocal() as db:
+        db.add(EmailMessage(contact_id=one["id"], company_id=company_id, sender="rds@example.com",
+                            recipient="lea@independent.example", subject="Hello", body="Hi",
+                            status="sent", sent_at=datetime(2026, 11, 20, 10, 30, tzinfo=timezone.utc)))
+        db.add(CRMTask(title="Call Léa", company_id=company_id, contact_id=one["id"],
+                       due_at=datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)))
+        db.commit()
+    rows, response = _export_csv(client, scope="saved")
+    assert len(rows) == 1  # One business per saved-lead row; contacts export separately.
+    assert response.headers["x-export-count"] == "1"
+    assert all(row["Business Name"] == company_name and row["Industry"] == "Healthcare" for row in rows)
+    assert all(row["Business Email"] == "office@independent.example" for row in rows)
+    assert all(row["Business Profile Data Source"] == "RDS onboarding questionnaire" for row in rows)
+    assert all(row["Business Phone Number"] == "'0123456789" for row in rows)
+    assert all(row["Lead Notes"] == "Follow up, Thursday\nnext week" for row in rows)
+    assert all(row["Notes"] == "Follow up, Thursday\nnext week" for row in rows)
+    assert rows[0]["Business Category"] == "Dental clinic"
+    assert rows[0]["Website Status"] == "Website Listed"
+    assert rows[0]["Rating (independent source)"] == "4.2"
+    assert rows[0]["Reviews Count (independent source)"] == "35"
+    assert rows[0]["Business Operating Status"] == "OPERATIONAL"
+    lea_row = rows[0]
+    assert lea_row["Contact ID"] == str(one["id"])
+    assert lea_row["Contact Full Name"] == "Léa Khan"
+    assert lea_row["Contact Data Source"] == "Customer-provided contact card"
+    assert lea_row["Contact Phone"] == "'+971 50 123 4567"
+    assert lea_row["Last Contacted"] == "2026-11-20T10:30:00Z"
+    assert lea_row["Next Follow-up Date"] == "2026-12-01T09:00:00Z"
+    contact_rows, _ = _export_csv(client, scope="contacts")
+    assert len(contact_rows) == 3
+    assert next(row for row in contact_rows if row["Contact ID"] == str(two["id"]))["Contact Email"] == ""
+    xlsx = client.post("/api/export", json={"format": "xlsx", "scope": "saved_selected", "lead_ids": [linked["lead_id"]]})
+    assert xlsx.status_code == 200
+    sheet = load_workbook(io.BytesIO(xlsx.content)).active
+    assert sheet.max_row == 2
+    assert sheet.cell(2, COLUMNS.index("Business Phone Number") + 1).value == "0123456789"
+    assert sheet.cell(2, COLUMNS.index("Business Phone Number") + 1).data_type == "s"
+    assert sheet.cell(2, COLUMNS.index("Rating (independent source)") + 1).value == 4.2
+    assert sheet.cell(2, COLUMNS.index("Reviews Count (independent source)") + 1).value == 35
+
+
+def test_export_filters_selected_records_and_pagination_without_google_hydration(logged_in):
+    client = logged_in
+    for index in range(31):
+        company = client.post("/api/crm/companies", json={"name": f"Client {index:02d}", "city": "Dubai" if index < 30 else "Abu Dhabi"}).json()
+        with SessionLocal() as db:
+            db.add(Lead(place_id=f"TEST-{index}", company_id=company["id"], notes=f"Own note {index}"))
+            db.commit()
+    before = len(urls)
+    rows, _ = _export_csv(client, scope="saved", q="Dubai")
+    assert len(rows) == 30 and all(row["City"] == "Dubai" for row in rows)
+    assert len(urls) == before  # Export never calls Google Place Details.
+    listing = client.get("/api/leads?limit=25&q=Dubai").json()
+    assert listing["total"] == 30 and len(listing["items"]) == 25
+    selected_ids = [listing["items"][0]["id"], listing["items"][0]["id"]]
+    selected, _ = _export_csv(client, scope="saved_selected", lead_ids=selected_ids)
+    assert len(selected) == 1 and selected[0]["Lead ID"] == str(selected_ids[0])
+    result_rows, _ = _export_csv(client, scope="results", place_ids=["B2", "TEST-0", "B2"])
+    assert [row["Google Place ID"] for row in result_rows] == ["B2", "TEST-0"]
+    assert result_rows[0]["Business Name"] == "" and result_rows[1]["Business Name"] == "Client 00"
+
+
+def test_explicit_google_sourced_crm_fields_are_withheld(logged_in):
+    linked = logged_in.post("/api/leads", json={"place_ids": ["A1"]}).json()["records"][0]
+    company_id = linked["company_id"]
+    changed = logged_in.patch(f"/api/crm/companies/{company_id}", json={
+        "name": "Copied listing name", "website": "https://copied.example", "city": "Copied city",
+        "profile_data_source": "Google Places API", "email": "copied@example.com",
+        "contact_data_source": "Google Maps",
+    })
+    assert changed.status_code == 200
+    logged_in.post("/api/crm/contacts", json={"company_id": company_id, "first_name": "Copied person",
+                                                   "email": "copied-person@example.com", "data_source": "Google Maps"})
+    rows, _ = _export_csv(logged_in, scope="saved")
+    assert rows and all(row["Google Place ID"] == "A1" for row in rows)
+    assert all(not row["Business Name"] and not row["Website URL"] and not row["City"] for row in rows)
+    assert all(not row["Business Email"] and not row["Contact Email"] for row in rows)
+    assert all(row["Business Profile Data Source"] == "Google Places API" for row in rows)
+
+
+def test_export_restricts_crm_data_to_visible_sales_records(logged_in):
+    owner = logged_in
+    other = owner.post("/api/crm/companies", json={"name": "Owner Private", "email": "private@example.com", "contact_data_source": "Owner supplied"}).json()
+    owner.post("/api/crm/users", json={"username": "seller", "password": "LongTeamPassword123!", "role": "sales_executive"})
+    owner.post("/api/auth/logout")
+    assert owner.post("/api/auth/login", json={"username": "seller", "password": "LongTeamPassword123!"}).status_code == 200
+    mine = owner.post("/api/crm/companies", json={"name": "Seller Client"}).json()
+    own_rows, _ = _export_csv(owner, scope="companies")
+    assert [row["Business Name"] for row in own_rows] == ["Seller Client"]
+    assert owner.post("/api/export", json={"format": "csv", "scope": "companies_selected", "company_ids": [other["id"]]}).status_code == 400
+    assert owner.post("/api/export", json={"format": "csv", "scope": "companies_selected", "company_ids": [mine["id"]]}).status_code == 200
+    owner.post("/api/auth/logout")
+    owner.post("/api/auth/login", json={"username": "admin", "password": TEST_PASSWORD})
+    private_contact = owner.post("/api/crm/contacts", json={"company_id": mine["id"], "first_name": "Private", "email": "person-private@example.com", "assigned_to": "admin"}).json()
+    assert private_contact["assigned_to"] == "admin"
+    owner.post("/api/auth/logout")
+    owner.post("/api/auth/login", json={"username": "seller", "password": "LongTeamPassword123!"})
+    seller_rows, _ = _export_csv(owner, scope="companies_selected", company_ids=[mine["id"]])
+    assert len(seller_rows) == 1 and seller_rows[0]["Contact Email"] == ""
+    assert owner.post("/api/auth/logout").status_code == 200
+    assert owner.post("/api/export", json={"format": "csv", "scope": "companies"}).status_code == 401
+
+
+def test_crm_place_link_dedupes_without_storing_google_content(logged_in):
+    first = logged_in.post("/api/crm/companies/from-place", json={"place_id": "A1"})
+    assert first.status_code == 201
+    assert first.json()["name"] == "" and first.json()["place_id"] == "A1"
+    second = logged_in.post("/api/crm/companies/from-place", json={"place_id": "A1"})
+    assert second.json()["id"] == first.json()["id"]
+    assert len(logged_in.get("/api/crm/companies").json()) == 1
+    with SessionLocal() as db:
+        row = db.get(Company, first.json()["id"])
+        assert row.website == "" and row.phone == "" and row.address == ""
+
+
+def test_saved_places_create_linked_companies_without_copying_google_contact_data(logged_in):
+    first = logged_in.post("/api/leads", json={"place_ids": ["A1", "B2"]}).json()
+    assert first["added"] == 2
+    assert all(record["company_id"] and record["contact_id"] is None for record in first["records"])
+    repeated = logged_in.post("/api/leads", json={"place_ids": ["A1", "B2"]}).json()
+    assert repeated["added"] == 0 and repeated["skipped"] == 2
+    assert repeated["records"] == first["records"]
+    overview = logged_in.get("/api/crm/prospects").json()
+    assert overview["total"] == 2
+    dental = next(row for row in overview["items"] if row["place_id"] == "A1")
+    assert dental["live_place"]["name"] == "Smile Dental"
+    assert dental["live_place"]["phone"] == "080 1234 5678"
+    assert dental["live_place"]["category"] == "Dental clinic"
+    assert dental["live_place"]["city"] == "Bengaluru"
+    detail = logged_in.get(f"/api/crm/companies/{dental['id']}").json()
+    assert detail["live_place"]["rating"] == 4.6
+    assert detail["live_place"]["review_count"] == 1234
+    assert detail["live_place"]["business_status"] == "OPERATIONAL"
+    assert detail["live_place"]["address"] == "HSR Layout, Bengaluru"
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count(Contact.id))) == 0
+        assert all(not row.name and not row.phone and not row.website and not row.address for row in db.scalars(select(Company)))
+        assert all(row.company_id and row.contact_id is None for row in db.scalars(select(Lead)))
+
+
+def test_independent_company_details_create_one_business_contact_and_preserve_manual_edits(logged_in):
+    linked = logged_in.post("/api/crm/companies/from-place", json={"place_id": "A1"}).json()
+    company_id = linked["id"]
+    assert logged_in.patch(f"/api/crm/companies/{company_id}", json={"phone": "+971555000001"}).status_code == 422
+    changed = logged_in.patch(f"/api/crm/companies/{company_id}", json={"email": "hello@independent.example", "phone": "+971555000001", "contact_data_source": "Provided directly by the business with permission"})
+    assert changed.status_code == 200
+    contacts = logged_in.get(f"/api/crm/contacts?company_id={company_id}").json()
+    assert len(contacts) == 1
+    contact = contacts[0]
+    assert contact["contact_type"] == "business" and contact["first_name"] == ""
+    assert (contact["email"], contact["phone"], contact["consent"], contact["whatsapp_consent"]) == ("hello@independent.example", "+971555000001", False, False)
+    saved = logged_in.post("/api/leads", json={"place_ids": ["A1"]}).json()
+    assert saved["records"][0]["contact_id"] == contact["id"]
+    logged_in.patch(f"/api/crm/contacts/{contact['id']}", json={"phone": "+971555000099"})
+    logged_in.patch(f"/api/crm/companies/{company_id}", json={"phone": "+971555000002"})
+    assert logged_in.get(f"/api/crm/contacts/{contact['id']}").json()["phone"] == "+971555000099"
+    assert logged_in.post("/api/leads", json={"place_ids": ["A1"]}).json()["records"][0]["contact_id"] == contact["id"]
+    assert len(logged_in.get(f"/api/crm/contacts?company_id={company_id}").json()) == 1
+
+
+@pytest.mark.parametrize("field,value", [("email", "business@independent.example"), ("phone", "+971555000123")])
+def test_phone_or_email_alone_creates_business_contact(logged_in, field, value):
+    place_id = f"independent-{field}"
+    linked = logged_in.post("/api/crm/companies/from-place", json={"place_id": place_id}).json()
+    changed = logged_in.patch(f"/api/crm/companies/{linked['id']}", json={field: value, "contact_data_source": "Customer provided this directly with permission"})
+    assert changed.status_code == 200
+    contact = logged_in.get(f"/api/crm/contacts?company_id={linked['id']}").json()[0]
+    assert contact[field] == value and contact["first_name"] == ""
+    assert logged_in.post("/api/leads", json={"place_ids": [place_id]}).json()["records"][0]["contact_id"] == contact["id"]
+
+
+def test_personalized_email_and_whatsapp_previews_use_names_and_fallbacks(logged_in):
+    linked = logged_in.post("/api/leads", json={"place_ids": ["A1"]}).json()["records"][0]
+    templates = logged_in.get("/api/crm/templates").json()
+    email = next(row for row in templates if row["name"] == "Website Development Introduction")
+    whatsapp = next(row for row in templates if row["name"] == "WhatsApp Business Introduction")
+    fallback = logged_in.post("/api/crm/templates/preview", json={"company_id": linked["company_id"], "template_id": email["id"]})
+    assert fallback.status_code == 200
+    assert "Smile Dental" not in fallback.json()["subject"]
+    assert "Hello," in fallback.json()["body"]
+    assert "{{" not in fallback.json()["body"]
+    logged_in.patch(f"/api/crm/companies/{linked['company_id']}", json={"name": "Royal Cafe"})
+    personalized = logged_in.post("/api/crm/templates/preview", json={"company_id": linked["company_id"], "template_id": email["id"]}).json()
+    assert "Royal Cafe" in personalized["subject"] and "Hello Royal Cafe Team," in personalized["body"]
+    assert logged_in.post("/api/crm/contacts", json={"company_id": linked["company_id"], "first_name": "Ahmed", "whatsapp": "+971555000001", "whatsapp_consent": True}).status_code == 422
+    contact = logged_in.post("/api/crm/contacts", json={"company_id": linked["company_id"], "first_name": "Ahmed", "email": "ahmed@independent.example", "whatsapp": "+971555000001", "consent": True, "whatsapp_consent": True, "whatsapp_consent_note": "Ahmed opted in on our website form"}).json()
+    assert contact["whatsapp_consent"] is True and contact["whatsapp_consent_note"]
+    with SessionLocal() as db:
+        assert db.scalar(select(Lead.contact_id).where(Lead.place_id == "A1")) == contact["id"]
+    named = logged_in.post("/api/crm/templates/preview", json={"contact_id": contact["id"], "template_id": email["id"]}).json()
+    assert "Hello Ahmed," in named["body"] and "Royal Cafe" in named["body"]
+    wa = logged_in.post("/api/crm/templates/preview", json={"contact_id": contact["id"], "template_id": whatsapp["id"]}).json()
+    assert wa["channel"] == "whatsapp" and wa["recipient"] == "+971555000001" and "Ahmed" in wa["body"]
+    assert logged_in.post("/api/crm/emails/send", json={"contact_id": contact["id"], "template_id": whatsapp["id"], "subject": "Wrong channel", "body": wa["body"]}).status_code == 422
+    custom = logged_in.post("/api/crm/templates", json={"name": "Unknown field", "channel": "whatsapp", "body": "Hello {{contact.nickname}}"}).json()
+    assert logged_in.post("/api/crm/templates/preview", json={"contact_id": contact["id"], "template_id": custom["id"]}).status_code == 422
+
+
+def test_salon_templates_use_independent_crm_name_and_metrics_need_source(logged_in):
+    linked = logged_in.post("/api/crm/companies/from-place", json={"place_id": "A1"}).json()
+    company_id = linked["id"]
+    assert logged_in.patch(f"/api/crm/companies/{company_id}", json={"rating": 4.5}).status_code == 422
+    assert logged_in.patch(f"/api/crm/companies/{company_id}", json={"rating": 4.5, "metrics_data_source": "Google Maps"}).status_code == 422
+    changed = logged_in.patch(f"/api/crm/companies/{company_id}", json={
+        "name": "KK Salons", "category": "Salon", "profile_data_source": "Business owner interview",
+        "rating": 4.5, "reviews_count": 12, "metrics_data_source": "Licensed survey with export rights",
+    })
+    assert changed.status_code == 200, changed.text
+    templates = logged_in.get("/api/crm/templates").json()
+    email = next(template for template in templates if template["name"] == "Salon Website Development")
+    whatsapp = next(template for template in templates if template["name"] == "Salon WhatsApp Introduction")
+    for template in (email, whatsapp):
+        preview = logged_in.post("/api/crm/templates/preview", json={"company_id": company_id, "template_id": template["id"]})
+        assert preview.status_code == 200 and "KK Salons" in preview.json()["body"]
+        assert "Hello KK Salons Team," in preview.json()["body"]
+        assert "{{" not in preview.json()["body"]
+    rows, _ = _export_csv(logged_in, scope="companies_selected", company_ids=[company_id])
+    assert rows[0]["Rating (independent source)"] == "4.5"
+    assert rows[0]["Reviews Count (independent source)"] == "12"
+
+
+def test_crm_company_contact_deal_task_and_dashboard(logged_in):
+    client = logged_in
+    company = client.post("/api/crm/companies", json={"name": "Independent Client", "city": "Bengaluru"}).json()
+    assert company["assigned_to"] == "admin"
+    contact = client.post("/api/crm/contacts", json={"company_id": company["id"], "first_name": "Asha", "email": "asha@example.com", "consent": True}).json()
+    assert contact["id"]
+    assert client.post("/api/crm/contacts", json={"first_name": "Duplicate", "email": "ASHA@example.com"}).status_code == 409
+    stages = client.get("/api/crm/stages").json()
+    assert stages[0]["name"] == "New Lead"
+    deal = client.post("/api/crm/deals", json={"company_id": company["id"], "contact_id": contact["id"], "title": "Website redesign", "stage_id": stages[0]["id"], "value": 100000, "probability": 50}).json()
+    assert deal["value"] == 100000
+    won = next(s for s in stages if s["name"] == "Won")
+    assert client.post(f"/api/crm/deals/{deal['id']}/move", json={"stage_id": won["id"]}).json()["stage_id"] == won["id"]
+    task = client.post("/api/crm/tasks", json={"title": "Send proposal", "company_id": company["id"], "contact_id": contact["id"], "deal_id": deal["id"], "due_at": "2020-01-01T00:00:00Z"}).json()
+    assert task["id"]
+    assert client.patch(f"/api/crm/tasks/{task['id']}", json={"completed": True}).json()["completed"] is True
+    profile = client.get(f"/api/crm/companies/{company['id']}").json()
+    assert len(profile["contacts"]) == len(profile["deals"]) == len(profile["tasks"]) == 1
+    assert any(a["action"] == "deal.moved" for a in profile["activities"])
+    assert client.post("/api/crm/activities", json={"contact_id": contact["id"], "detail": "Asked for a quote"}).status_code == 201
+    contact_profile = client.get(f"/api/crm/contacts/{contact['id']}").json()
+    assert any(a["detail"] == "Asked for a quote" for a in contact_profile["activities"])
+    assert client.patch(f"/api/crm/contacts/{contact['id']}", json={"job_title": "Owner"}).json()["job_title"] == "Owner"
+    dashboard = client.get("/api/crm/dashboard").json()
+    assert dashboard["companies"] == 1 and dashboard["won_deals"] == 1 and dashboard["tasks_due"] == 0
+
+
+def test_crm_team_role_and_revocation(logged_in):
+    owner = logged_in
+    response = owner.post("/api/crm/users", json={"username": "seller", "password": "LongTeamPassword123!", "role": "sales_executive"})
+    assert response.status_code == 201
+    seller_id = response.json()["id"]
+    assert "password_hash" not in response.json()
+    owner.post("/api/auth/logout")
+    assert owner.post("/api/auth/login", json={"username": "seller", "password": "LongTeamPassword123!"}).status_code == 200
+    assert owner.get("/api/crm/me").json() == {"username": "seller", "role": "sales_executive"}
+    assert owner.post("/api/crm/users", json={"username": "other", "password": "LongTeamPassword123!", "role": "finance"}).status_code == 403
+    assert owner.get("/api/crm/users").status_code == 403
+    own_company = owner.post("/api/crm/companies", json={"name": "Owned by seller", "assigned_to": "admin"}).json()
+    assert own_company["assigned_to"] == "seller"
+    owner.post("/api/auth/logout")
+    owner.post("/api/auth/login", json={"username": "admin", "password": TEST_PASSWORD})
+    other = owner.post("/api/crm/companies", json={"name": "Owner client"}).json()
+    owner.patch(f"/api/crm/users/{seller_id}", json={"active": False})
+    owner.post("/api/auth/logout")
+    assert owner.post("/api/auth/login", json={"username": "seller", "password": "LongTeamPassword123!"}).status_code == 401
+    assert owner.get("/api/crm/companies").status_code == 401
+    owner.post("/api/auth/login", json={"username": "admin", "password": TEST_PASSWORD})
+    owner.patch(f"/api/crm/users/{seller_id}", json={"active": True})
+    owner.post("/api/auth/logout")
+    owner.post("/api/auth/login", json={"username": "seller", "password": "LongTeamPassword123!"})
+    assert [c["id"] for c in owner.get("/api/crm/companies").json()] == [own_company["id"]]
+    assert owner.get(f"/api/crm/companies/{other['id']}").status_code == 404
+    assert owner.delete("/api/leads/1").status_code == 403
+    assert owner.patch(f"/api/crm/companies/{other['id']}", json={"name": "Not yours"}).status_code == 404
+
+
+def test_gmail_oauth_template_preview_and_real_send_path(logged_in, monkeypatch):
+    client = logged_in
+    settings = get_settings()
+    monkeypatch.setattr(settings, "google_oauth_client_id", "test-client")
+    monkeypatch.setattr(settings, "google_oauth_client_secret", "test-secret")
+    monkeypatch.setattr(settings, "integration_encryption_key", Fernet.generate_key().decode())
+    monkeypatch.setattr(settings, "public_base_url", "http://localhost:5173")
+    assert len(client.get("/api/crm/templates").json()) >= 25
+    company = client.post("/api/crm/companies", json={"name": "Client Studio"}).json()
+    contact = client.post("/api/crm/contacts", json={"company_id": company["id"], "first_name": "Mira", "email": "mira@example.com", "consent": True}).json()
+    template = next(t for t in client.get("/api/crm/templates").json() if t["name"] == "Initial introduction")
+    no_consent = client.post("/api/crm/contacts", json={"first_name": "No", "email": "no@example.com"}).json()
+    assert client.post("/api/crm/emails/send", json={"contact_id": no_consent["id"], "subject": "Hi", "body": "Hello"}).status_code == 422
+    preview = client.post("/api/crm/templates/preview", json={"template_id": template["id"], "contact_id": contact["id"]})
+    assert preview.status_code == 200
+    assert "Mira" in preview.json()["body"] and "Client Studio" in preview.json()["subject"]
+
+    original_client = httpx.Client
+    requests = []
+
+    def google_oauth(request):
+        requests.append(request)
+        if request.url.path == "/token" and b"authorization_code" in request.content:
+            return httpx.Response(200, json={"access_token": "test-access", "refresh_token": "test-refresh", "scope": communications.OAUTH_SCOPES})
+        if request.url.path == "/token":
+            return httpx.Response(200, json={"access_token": "refreshed-access"})
+        if request.url.path == "/v1/userinfo":
+            return httpx.Response(200, json={"email": "rds@example.com", "email_verified": True})
+        if request.url.path.endswith("/messages/send"):
+            payload = json.loads(request.content)
+            assert payload["raw"]
+            return httpx.Response(200, json={"id": "gmail-message-1", "threadId": "gmail-thread-1"})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(communications.httpx, "Client", lambda *args, **kwargs: original_client(transport=httpx.MockTransport(google_oauth), **kwargs))
+    start = client.get("/api/crm/gmail/start")
+    assert start.status_code == 200
+    url = start.json()["authorization_url"]
+    state = parse_qs(urlparse(url).query)["state"][0]
+    callback = client.get("/api/crm/gmail/callback", params={"state": state, "code": "one-time-code"}, follow_redirects=False)
+    assert callback.status_code == 303
+    assert client.get("/api/crm/gmail/status").json()["email"] == "rds@example.com"
+    with SessionLocal() as db:
+        stored = db.query(GmailConnection).one()
+        assert "test-refresh" not in stored.refresh_token_encrypted
+    sent = client.post("/api/crm/emails/send", json={"contact_id": contact["id"], "template_id": template["id"], "subject": preview.json()["subject"], "body": preview.json()["body"]})
+    assert sent.status_code == 201
+    assert sent.json()["status"] == "sent" and sent.json()["provider_message_id"] == "gmail-message-1"
+    assert len(client.get(f"/api/crm/emails?contact_id={contact['id']}").json()) == 1
+    assert len(requests) == 4
+    assert client.post("/api/crm/gmail/disconnect").json() == {"connected": False}
+
+
+def test_additive_migrations_preserve_existing_lead(tmp_path, monkeypatch):
+    settings = get_settings()
+    url = f"sqlite:///{tmp_path / 'migration.db'}"
+    monkeypatch.setattr(settings, "database_url", url)
+    cfg = Config("alembic.ini")
+    command.upgrade(cfg, "0001")
+    engine = create_engine(url)
+    with engine.begin() as conn:
+        now = datetime.now(timezone.utc)
+        conn.execute(Lead.__table__.insert().values(place_id="existing-place", notes="keep me", created_at=now, updated_at=now))
+    command.upgrade(cfg, "head")
+    with engine.connect() as conn:
+        kept = conn.execute(select(Lead.place_id, Lead.notes)).one()
+        assert kept == ("existing-place", "keep me")
+
+
+def test_upgrade_existing_0003_schema_with_saved_leads(tmp_path, monkeypatch):
+    """Exercise the real production-shaped path, not current ORM create_all tables."""
+    settings = get_settings()
+    url = f"sqlite:///{tmp_path / 'old-crm.db'}"
+    monkeypatch.setattr(settings, "database_url", url)
+    cfg = Config("alembic.ini")
+    command.upgrade(cfg, "0003")
+    engine = create_engine(url)
+    with engine.begin() as conn:
+        # Revisions 0002/0003 create tables from metadata; remove later columns
+        # to reproduce a database that was actually deployed at 0003.
+        for statement in (
+            "ALTER TABLE crm_contacts DROP COLUMN contact_type",
+            "ALTER TABLE crm_contacts DROP COLUMN whatsapp_consent",
+            "ALTER TABLE crm_contacts DROP COLUMN whatsapp_consent_note",
+            "ALTER TABLE crm_email_templates DROP COLUMN channel",
+            "ALTER TABLE crm_companies DROP COLUMN contact_data_source",
+            "ALTER TABLE crm_companies DROP COLUMN profile_data_source",
+            "ALTER TABLE crm_contacts DROP COLUMN data_source",
+        ):
+            conn.exec_driver_sql(statement)
+        now = datetime.now(timezone.utc).isoformat()
+        conn.exec_driver_sql("INSERT INTO leads (place_id, notes, created_at, updated_at) VALUES (?, ?, ?, ?)", ("old-place", "preserve note", now, now))
+    command.upgrade(cfg, "head")
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0010"
+        assert conn.exec_driver_sql("SELECT place_id, notes FROM leads").one() == ("old-place", "preserve note")
+        assert conn.exec_driver_sql("SELECT count(*) FROM leads WHERE company_id IS NOT NULL").scalar_one() == 1
+        assert conn.exec_driver_sql("SELECT count(*) FROM crm_companies WHERE place_id = 'old-place'").scalar_one() == 1
+        assert conn.exec_driver_sql("SELECT profile_data_source FROM crm_companies WHERE place_id = 'old-place'").scalar_one() == ""
+
+
+def test_template_crud_and_finance_permissions(logged_in):
+    client = logged_in
+    created = client.post("/api/crm/templates", json={"name": "Custom follow-up", "category": "follow-up", "subject": "Hello", "body": "Hi {{contact.first_name}}"})
+    assert created.status_code == 201
+    template_id = created.json()["id"]
+    assert client.patch(f"/api/crm/templates/{template_id}", json={"subject": "Updated"}).json()["subject"] == "Updated"
+    copied = client.post(f"/api/crm/templates/{template_id}/duplicate")
+    assert copied.status_code == 201 and copied.json()["name"].startswith("Custom follow-up copy")
+    assert client.delete(f"/api/crm/templates/{template_id}").json() == {"deleted": 1}
+    assert client.delete(f"/api/crm/templates/{copied.json()['id']}").json() == {"deleted": 1}
+    assert client.post("/api/crm/users", json={"username": "bookkeeper", "password": "FinancePassword123!", "role": "finance"}).status_code == 201
+    client.post("/api/auth/logout")
+    assert client.post("/api/auth/login", json={"username": "bookkeeper", "password": "FinancePassword123!"}).status_code == 200
+    assert client.get("/api/crm/companies").status_code == 200
+    assert client.post("/api/crm/companies", json={"name": "Forbidden"}).status_code == 403
+    assert client.post("/api/search", json={"category": "Dental", "location": "Bengaluru"}).status_code == 403
+    assert client.get("/api/crm/emails").status_code == 403
+
+
+def test_profile_password_business_and_private_image(logged_in):
+    client = logged_in
+    assert client.patch("/api/crm/settings/profile", json={"display_name": "Rayyaan", "first_name": "Manaazir", "last_name": "Rayyaan"}).status_code == 200
+    assert client.get("/api/crm/settings/profile").json()["display_name"] == "Rayyaan"
+    assert client.patch("/api/crm/settings/business", json={"name": "RDS Test", "email": "", "phone": "", "website": "", "address": "", "country": "India", "currency": "INR", "timezone": "Asia/Kolkata", "email_signature": "Regards, RDS", "quotation_branding": "", "proposal_branding": ""}).status_code == 200
+    assert client.get("/api/crm/settings/business").json()["name"] == "RDS Test"
+    png = b"\x89PNG\r\n\x1a\n" + b"test-image"
+    assert client.put("/api/crm/settings/profile/avatar", content=png, headers={"content-type": "image/png"}).status_code == 200
+    assert client.get("/api/crm/settings/profile/avatar").content == png
+    assert client.put("/api/crm/settings/profile/avatar", content=b"not-image", headers={"content-type": "image/png"}).status_code == 422
+    old_cookie = client.cookies.get("rds_session")
+    assert client.post("/api/crm/settings/password", json={"current_password": "wrong", "new_password": "NewStrongPassword123", "confirm_password": "NewStrongPassword123"}).status_code == 401
+    changed = client.post("/api/crm/settings/password", json={"current_password": TEST_PASSWORD, "new_password": "NewStrongPassword123", "confirm_password": "NewStrongPassword123"})
+    assert changed.status_code == 200
+    assert client.get("/api/crm/settings/profile").status_code == 200
+    client.cookies.set("rds_session", old_cookie)
+    assert client.get("/api/crm/settings/profile").status_code == 401
+    assert client.post("/api/auth/login", json={"username": "admin", "password": TEST_PASSWORD}).status_code == 401
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "NewStrongPassword123"}).status_code == 200
+
+
+def test_whatsapp_config_webhook_opt_out_and_default_send_stop(logged_in, monkeypatch):
+    client = logged_in
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(get_settings(), "integration_encryption_key", key)
+    configured = client.post("/api/crm/whatsapp/configure", json={"meta_business_id": "mb1", "waba_id": "wa1", "phone_number_id": "ph1", "access_token": "test-access-token", "app_secret": "test-app-secret"})
+    assert configured.status_code == 200
+    token = configured.json()["webhook_verify_token"]
+    status = client.get("/api/crm/whatsapp/status").json()
+    assert status["configured"] is True and status["access_token_masked"] == "••••••••"
+    assert "test-access-token" not in str(status)
+    assert status["emergency_stop"] is True and status["production_sending_enabled"] is False
+    verify = client.get("/api/crm/whatsapp/webhook", params={"hub.mode": "subscribe", "hub.verify_token": token, "hub.challenge": "hello"})
+    assert verify.status_code == 200 and verify.text == "hello"
+    company = client.post("/api/crm/companies", json={"name": "Customer"}).json()
+    contact = client.post("/api/crm/contacts", json={"first_name": "A", "company_id": company["id"], "whatsapp": "+971555000001", "whatsapp_consent": True, "whatsapp_consent_note": "Website form", "whatsapp_consent_at": "2026-11-20T10:00:00Z", "whatsapp_consent_source": "Website form", "whatsapp_consent_scope": "RDS offers", "whatsapp_consent_evidence": "form-123"}).json()
+    assert client.post("/api/crm/whatsapp/send-template", json={"client_request_id": "test-request-00001", "contact_id": contact["id"], "template_name": "hello_world"}).status_code == 503
+    payload = {"object": "whatsapp_business_account", "entry": [{"changes": [{"value": {"metadata": {"phone_number_id": "ph1"}, "messages": [{"id": "wamid.in1", "from": "971555000001", "type": "text", "text": {"body": "STOP"}}]}}]}]}
+    raw = json.dumps(payload).encode()
+    signature = "sha256=" + hmac.new(b"test-app-secret", raw, hashlib.sha256).hexdigest()
+    assert client.post("/api/crm/whatsapp/webhook", content=raw, headers={"x-hub-signature-256": "bad"}).status_code == 403
+    received = client.post("/api/crm/whatsapp/webhook", content=raw, headers={"x-hub-signature-256": signature})
+    assert received.status_code == 200 and received.json()["processed"] == 1
+    assert client.post("/api/crm/whatsapp/webhook", content=raw, headers={"x-hub-signature-256": signature}).json()["processed"] == 0
+    assert client.get(f"/api/crm/contacts/{contact['id']}").json()["whatsapp_opted_out"] is True
+    history = client.get(f"/api/crm/whatsapp/messages?contact_id={contact['id']}").json()
+    assert len(history) == 1 and history[0]["classification"] == "opted_out"
+    assert any(task["contact_id"] == contact["id"] for task in client.get("/api/crm/tasks").json())
+
+
+def test_discovery_campaign_review_queue(logged_in, monkeypatch):
+    client = logged_in
+    create = client.post("/api/crm/automation/campaigns", json={"name": "Dental discovery", "search": {"category": "Dental", "location": "Bengaluru", "website_availability": "all"}, "max_api_requests": 1, "max_qualifying_leads": 2})
+    assert create.status_code == 201
+    campaign = create.json()
+    assert campaign["enabled"] is False and campaign["mode"] == "manual"
+    run = client.post(f"/api/crm/automation/campaigns/{campaign['id']}/run")
+    assert run.status_code == 200 and run.json()["api_requests"] == 1 and run.json()["qualified"] == 2
+    queue = client.get("/api/crm/automation/prospects").json()
+    assert len(queue) == 2 and "name" not in queue[0]
+    live = client.get(f"/api/crm/automation/prospects/{queue[0]['id']}/live")
+    assert live.status_code == 200 and live.json()["place"]["name"]
+    approved = client.post(f"/api/crm/automation/prospects/{queue[0]['id']}/action", json={"action": "approve"})
+    assert approved.status_code == 200 and approved.json()["company_id"]
+    assert client.get("/api/crm/automation/dashboard").json()["approved_prospects"] == 1
+    assert client.get("/api/crm/automation/tick").status_code == 401
+    monkeypatch.setattr(get_settings(), "cron_secret", "test-long-cron-secret")
+    assert client.patch(f"/api/crm/automation/campaigns/{campaign['id']}/state", json={"enabled": True}).status_code == 200
+    assert client.get("/api/crm/automation/tick", headers={"authorization": "Bearer test-long-cron-secret"}).json()["processed"] == 1
+    assert client.get("/api/crm/automation/tick", headers={"authorization": "Bearer test-long-cron-secret"}).json()["processed"] == 0
+
+
+def test_approved_whatsapp_send_is_idempotent_and_status_is_webhook_verified(logged_in, monkeypatch):
+    client = logged_in
+    monkeypatch.setattr(get_settings(), "integration_encryption_key", Fernet.generate_key().decode())
+    assert client.post("/api/crm/whatsapp/configure", json={"waba_id": "wa1", "phone_number_id": "ph1", "access_token": "test-access-token", "app_secret": "test-app-secret"}).status_code == 200
+    company = client.post("/api/crm/companies", json={"name": "Opted-in customer"}).json()
+    contact = client.post("/api/crm/contacts", json={"first_name": "A", "company_id": company["id"], "whatsapp": "+971555000002", "whatsapp_consent": True, "whatsapp_consent_note": "First-party form", "whatsapp_consent_at": "2026-11-20T10:00:00Z", "whatsapp_consent_source": "First-party form", "whatsapp_consent_scope": "marketing", "whatsapp_consent_evidence": "form-456"}).json()
+    assert client.patch("/api/crm/whatsapp/sending-controls", json={"emergency_stop": False, "production_sending_enabled": True}).status_code == 422
+    requests = []
+    def meta(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.headers["Authorization"] == "Bearer test-access-token"
+        if request.method == "GET" and request.url.path.endswith("/ph1"):
+            return httpx.Response(200, json={"display_phone_number": "+971555000000", "verified_name": "RDS Test"})
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"name": "hello_world", "language": "en_US", "status": "APPROVED", "category": "MARKETING", "components": [{"type": "BODY", "text": "Hello {{1}}"}]}]})
+        return httpx.Response(200, json={"messages": [{"id": "wamid.out1"}]})
+    real_client = httpx.Client
+    monkeypatch.setattr(whatsapp.httpx, "Client", lambda **kwargs: real_client(transport=httpx.MockTransport(meta), **kwargs))
+    assert client.post("/api/crm/whatsapp/test").status_code == 200
+    assert client.patch("/api/crm/whatsapp/sending-controls", json={"emergency_stop": False, "production_sending_enabled": True}).status_code == 200
+    unconsented = client.post("/api/crm/contacts", json={"first_name": "B", "company_id": company["id"], "whatsapp": "+971555000003"}).json()
+    assert client.post("/api/crm/whatsapp/send-template", json={"client_request_id": "send-test-request-0002", "contact_id": unconsented["id"], "template_name": "hello_world"}).status_code == 422
+    assert len(requests) == 1
+    body = {"client_request_id": "send-test-request-0001", "contact_id": contact["id"], "template_name": "hello_world", "language": "en_US", "body_parameters": ["A"]}
+    sent = client.post("/api/crm/whatsapp/send-template", json=body)
+    assert sent.status_code == 201 and sent.json()["status"] == "submitted"
+    assert len(requests) == 3
+    assert client.post("/api/crm/whatsapp/send-template", json=body).json()["provider_message_id"] == "wamid.out1"
+    assert len(requests) == 3
+    payload = {"object": "whatsapp_business_account", "entry": [{"changes": [{"value": {"metadata": {"phone_number_id": "ph1"}, "statuses": [{"id": "wamid.out1", "status": "delivered", "timestamp": "123"}]}}]}]}
+    raw = json.dumps(payload).encode()
+    signature = "sha256=" + hmac.new(b"test-app-secret", raw, hashlib.sha256).hexdigest()
+    assert client.post("/api/crm/whatsapp/webhook", content=raw, headers={"x-hub-signature-256": signature}).status_code == 200
+    history = client.get(f"/api/crm/whatsapp/messages?contact_id={contact['id']}").json()
+    assert history[0]["status"] == "delivered"
