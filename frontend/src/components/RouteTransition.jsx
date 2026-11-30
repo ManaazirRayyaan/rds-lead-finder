@@ -25,5 +25,5 @@ export default function RouteTransition({ routeKey, children }) {
     return () => context.revert();
   }, [routeKey]);
 
-  return <div ref={rootRef} className="route-content min-w-0">{children}</div>;
+  return <div ref={rootRef} className="route-content min-w-0 flex-1">{children}</div>;
 }

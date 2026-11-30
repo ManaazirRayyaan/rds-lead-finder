@@ -24,7 +24,7 @@ export default function Login({ onLoggedIn, message = '' }) {
   };
 
   return (
-    <main className="flex min-h-full items-center justify-center bg-bg px-5 py-10">
+    <main className="flex min-h-dvh items-center justify-center bg-bg px-5 py-10">
       <div className="w-full max-w-sm">
         <div className="mb-7 flex items-center justify-center gap-3">
           <img src={logo} alt="" className="h-11 w-11 object-contain" />

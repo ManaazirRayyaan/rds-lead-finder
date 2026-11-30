@@ -51,7 +51,7 @@ export default function Sidebar({ route, role, displayName, setTheme, isDark, on
   };
   const closeMobile = (returnFocus = true) => {
     setMobileOpen(false);
-    if (returnFocus) requestAnimationFrame(() => menuButtonRef.current?.focus());
+    if (returnFocus) requestAnimationFrame(() => menuButtonRef.current?.focus({ preventScroll: true }));
   };
 
   useEffect(() => { setMobileOpen(false); }, [route]);
@@ -63,9 +63,19 @@ export default function Sidebar({ route, role, displayName, setTheme, isDark, on
   }, []);
   useEffect(() => {
     if (!mobileOpen) return;
+    const scrollPosition = window.scrollY;
+    const openRoute = location.hash;
     const previousOverflow = document.body.style.overflow;
+    const previousPosition = document.body.style.position;
+    const previousTop = document.body.style.top;
+    const previousWidth = document.body.style.width;
+    const previousRootOverflow = document.documentElement.style.overflow;
+    document.body.style.position = 'fixed';
+    document.body.style.top = `-${scrollPosition}px`;
+    document.body.style.width = '100%';
     document.body.style.overflow = 'hidden';
-    const frame = requestAnimationFrame(() => drawerRef.current?.querySelector('a')?.focus());
+    document.documentElement.style.overflow = 'hidden';
+    const frame = requestAnimationFrame(() => drawerRef.current?.querySelector('a')?.focus({ preventScroll: true }));
     const onKeyDown = (event) => {
       if (event.key === 'Escape') { event.preventDefault(); closeMobile(); return; }
       if (event.key !== 'Tab') return;
@@ -81,6 +91,11 @@ export default function Sidebar({ route, role, displayName, setTheme, isDark, on
       cancelAnimationFrame(frame);
       document.removeEventListener('keydown', onKeyDown);
       document.body.style.overflow = previousOverflow;
+      document.body.style.position = previousPosition;
+      document.body.style.top = previousTop;
+      document.body.style.width = previousWidth;
+      document.documentElement.style.overflow = previousRootOverflow;
+      window.scrollTo(0, location.hash === openRoute ? scrollPosition : 0);
     };
   }, [mobileOpen]);
 

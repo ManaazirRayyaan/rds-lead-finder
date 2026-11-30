@@ -25,7 +25,7 @@
 }
 
 @layer base {
-  html, body, #root { height: 100%; }
+  html, body, #root { min-height: 100%; }
   body { @apply bg-bg font-sans text-ink antialiased; font-feature-settings: 'tnum' 1, 'cv11' 1; overflow-x: hidden; }
   button, input, select, textarea { min-width: 0; }
   button, a, summary { touch-action: manipulation; }
@@ -49,8 +49,8 @@
   .nav-item.is-active { @apply bg-white/10 text-white; }
   .nav-item.is-active::before { content: ''; position: absolute; left: -8px; width: 4px; height: 22px; border-radius: 0 4px 4px 0; background: #f07c46; }
   .nav-item-compact { @apply justify-center px-2; }
-  .desktop-sidebar { width: 76px; transition: width .22s ease; }
-  .mobile-header { @apply flex shrink-0 items-center gap-3 border-b border-line bg-surface px-3; min-height: 56px; padding-top: env(safe-area-inset-top); }
+  .desktop-sidebar { position: sticky; top: 0; align-self: flex-start; width: 76px; height: 100dvh; transition: width .22s ease; }
+  .mobile-header { @apply flex shrink-0 items-center gap-3 border-b border-line bg-surface px-3; position: sticky; top: 0; z-index: 20; min-height: 56px; padding-top: env(safe-area-inset-top); }
   .mobile-drawer-shell { position: fixed; inset: 0; z-index: 60; visibility: hidden; pointer-events: none; transition: visibility 0s linear .22s; }
   .mobile-drawer-shell.is-open { visibility: visible; pointer-events: auto; transition-delay: 0s; }
   .mobile-drawer-backdrop { position: absolute; inset: 0; width: 100%; background: rgb(0 0 0 / .48); opacity: 0; transition: opacity .22s ease; }

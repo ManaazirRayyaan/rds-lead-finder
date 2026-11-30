@@ -73,7 +73,8 @@ export default function App() {
     if (auth.state === 'unauthenticated' && !legal) document.title = 'Sign in · RDS CRM';
     else document.title = `${route === 'dashboard' ? 'Dashboard' : route[0].toUpperCase() + route.slice(1)} · RDS CRM`;
     mainRef.current?.focus({ preventScroll: true });
-  }, [auth.state, route]);
+    window.scrollTo(0, 0);
+  }, [auth.state, route, routePath]);
 
   const notify = useCallback((message, kind = 'ok') => {
     setToast({ message, kind, id: Date.now() });
@@ -237,13 +238,13 @@ export default function App() {
   };
 
   if (auth.state === 'loading') {
-    return <div className="flex h-full items-center justify-center bg-bg text-sm text-muted">Checking your session…</div>;
+    return <div className="flex min-h-dvh items-center justify-center bg-bg text-sm text-muted">Checking your session…</div>;
   }
 
   if (auth.state === 'unauthenticated') {
     if (route === 'terms' || route === 'privacy') {
       return (
-        <main className="min-h-full bg-bg px-5 py-8 md:px-10">
+        <main className="min-h-dvh bg-bg px-5 py-8 md:px-10">
           <div className="mx-auto max-w-3xl">
             <a href="#dashboard" className="mb-7 inline-flex text-sm text-accent hover:underline">← Back to sign in</a>
             <Legal type={route} />
@@ -255,10 +256,10 @@ export default function App() {
   }
 
   return (
-    <div className="app-shell flex h-dvh min-w-0 flex-col overflow-hidden md:flex-row">
+    <div className="app-shell flex min-h-dvh min-w-0 flex-col md:flex-row">
       <Sidebar route={route} role={role} displayName={displayName || auth.username} setTheme={setTheme} isDark={isDark} onLogout={logout} />
-      <main ref={mainRef} tabIndex={-1} className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto outline-none">
-        <div className="mx-auto w-full max-w-[1440px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
+      <main ref={mainRef} tabIndex={-1} className="flex min-w-0 flex-1 flex-col outline-none">
+        <div className="mx-auto flex w-full max-w-[1440px] flex-1 flex-col px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
           <RouteTransition routeKey={routePath}>
           {route === 'dashboard' && <Dashboard status={status} search={search} recent={recent} onRerun={rerun} go={go} />}
           {route === 'search' && <Search search={search} setSearch={setSearch} runSearch={runSearch} clearSearch={clearSearch} savedIds={savedIds} saveLeads={saveLeads} notify={notify} onAddToCRM={addToCRM} />}
