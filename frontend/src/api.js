@@ -12,7 +12,8 @@ const headers = () => ({ 'Content-Type': 'application/json' });
 async function send(path, opts) {
   try {
     return await fetch(BASE + path, opts);
-  } catch {
+  } catch (error) {
+    if (error.name === 'AbortError') throw error;
     throw new Error('Cannot reach the RDS CRM server. Check that the backend is running and VITE_API_URL is correct.');
   }
 }
@@ -29,8 +30,8 @@ async function fail(res, path) {
   throw err;
 }
 
-export async function api(path, { method = 'GET', body } = {}) {
-  const res = await send(path, { method, credentials: 'include', headers: headers(), body: body ? JSON.stringify(body) : undefined });
+export async function api(path, { method = 'GET', body, signal } = {}) {
+  const res = await send(path, { method, credentials: 'include', headers: headers(), body: body ? JSON.stringify(body) : undefined, signal });
   if (!res.ok) await fail(res, path);
   return res.json();
 }

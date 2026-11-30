@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, Check, Plus, RefreshCw } from 'lucide-react';
 import { api, store } from '../api';
 import PageHeader from '../components/PageHeader';
@@ -86,6 +86,9 @@ export default function CRM({ section, recordId, notify, role, username }) {
   const [companies, setCompanies] = useState([]);
   const [contacts, setContacts] = useState([]);
   const [prospects, setProspects] = useState({ total: 0, items: [] });
+  const [prospectsLiveLoading, setProspectsLiveLoading] = useState(false);
+  const [prospectsLiveError, setProspectsLiveError] = useState('');
+  const loadRequest = useRef(0);
   const [deals, setDeals] = useState([]);
   const [stages, setStages] = useState([]);
   const [tasks, setTasks] = useState([]);
@@ -108,18 +111,66 @@ export default function CRM({ section, recordId, notify, role, username }) {
   const [stageEdit, setStageEdit] = useState(null);
 
   const load = useCallback(async () => {
+    const requestId = ++loadRequest.current;
     setLoading(true); setError('');
+    setProspectsLiveError('');
+    setProspectsLiveLoading(false);
     try {
-      const [c, p, d, s, t] = await Promise.all([
-        api('/api/crm/companies'), api('/api/crm/contacts'), api('/api/crm/deals'), api('/api/crm/stages'), api('/api/crm/tasks'),
+      const needsCompanies = ['companies', 'contacts', 'pipeline', 'tasks'].includes(section);
+      const [c, p, d, s, t, prospectsPage, users] = await Promise.all([
+        needsCompanies ? api('/api/crm/companies') : null,
+        section === 'contacts' ? api('/api/crm/contacts') : null,
+        section === 'pipeline' ? api('/api/crm/deals') : null,
+        section === 'pipeline' ? api('/api/crm/stages') : null,
+        section === 'tasks' ? api('/api/crm/tasks') : null,
+        section === 'contacts' ? api('/api/crm/prospects?limit=25') : null,
+        section === 'team' && ['owner', 'sales_manager'].includes(role) ? api('/api/crm/users') : null,
       ]);
-      setCompanies(c); setContacts(p); setDeals(d); setStages(s); setTasks(t);
-      if (section === 'contacts') setProspects(await api('/api/crm/prospects?limit=25'));
-      if (section === 'team' && ['owner', 'sales_manager'].includes(role)) setTeam(await api('/api/crm/users'));
-    } catch (e) { setError(e.message); }
-    finally { setLoading(false); }
+      if (requestId !== loadRequest.current) return;
+      if (c) setCompanies(c);
+      if (p) setContacts(p);
+      if (d) setDeals(d);
+      if (s) setStages(s);
+      if (t) setTasks(t);
+      if (prospectsPage) {
+        setProspects(prospectsPage);
+        const firstBatch = Math.min(10, prospectsPage.items.length);
+        if (firstBatch && prospectsPage.items.some((item) => item.live_loaded === false)) {
+          setProspectsLiveLoading(true);
+          void api(`/api/crm/prospects?limit=${firstBatch}&include_live=true`).then((livePage) => {
+            if (requestId !== loadRequest.current) return;
+            const byId = new Map(livePage.items.map((item) => [item.id, item]));
+            setProspects((current) => ({ ...current, items: current.items.map((item) => byId.get(item.id) || item) }));
+          }).catch((error) => {
+            if (requestId === loadRequest.current) setProspectsLiveError(error.message);
+          }).finally(() => {
+            if (requestId === loadRequest.current) setProspectsLiveLoading(false);
+          });
+        }
+      }
+      if (users) setTeam(users);
+    } catch (e) { if (requestId === loadRequest.current) setError(e.message); }
+    finally { if (requestId === loadRequest.current) setLoading(false); }
   }, [section, role]);
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    const request = loadRequest;
+    void load();
+    return () => { ++request.current; };
+  }, [load]);
+  const loadMoreProspectDetails = async () => {
+    const nextOffset = prospects.items.findIndex((item) => item.live_loaded === false);
+    if (nextOffset < 0 || prospectsLiveLoading) return;
+    const requestId = loadRequest.current;
+    setProspectsLiveLoading(true);
+    setProspectsLiveError('');
+    try {
+      const next = await api(`/api/crm/prospects?limit=${Math.min(10, prospects.items.length - nextOffset)}&offset=${nextOffset}&include_live=true`);
+      if (requestId !== loadRequest.current) return;
+      const byId = new Map(next.items.map((item) => [item.id, item]));
+      setProspects((current) => ({ ...current, items: current.items.map((item) => byId.get(item.id) || item) }));
+    } catch (error) { if (requestId === loadRequest.current) setProspectsLiveError(error.message); }
+    finally { if (requestId === loadRequest.current) setProspectsLiveLoading(false); }
+  };
   useEffect(() => { setSelected(null); setShowForm(false); setQuery(''); setSelectedCompanyIds(new Set()); setSelectedContactIds(new Set()); }, [section]);
   useEffect(() => {
     if (!recordId || !['companies', 'contacts'].includes(section)) return;
@@ -305,6 +356,8 @@ export default function CRM({ section, recordId, notify, role, username }) {
         {filteredProspects.map((p) => <button key={`prospect-${p.id}`} className="flex w-full flex-wrap items-center justify-between gap-3 px-5 py-4 text-left text-sm hover:bg-ink/[0.04]" onClick={() => { location.hash = `companies/${p.id}`; }}><div><p className="font-semibold">{p.name || p.live_place?.name || `Google prospect #${p.id}`}</p><p className="text-muted">Company / saved lead · {p.live_place?.phone || 'No phone listed'} · {p.live_place?.website || 'No website listed'}</p><p className="mt-1 text-xs text-muted">{p.live_place?.address || 'Location unavailable'} · {p.source} · {p.stage}</p></div><span className="text-accent">Open profile / add contact →</span></button>)}
       </div> : <Empty>No contacts or saved business prospects yet.</Empty>}
       {prospects.items.length > 0 && <p className="mt-3 text-xs text-muted">Live business listing details provided by Google Maps. Only Place IDs and independently entered CRM details are stored.</p>}
+      {prospects.items.some((item) => item.live_loaded === false) && <button className="btn mt-3" disabled={prospectsLiveLoading} onClick={loadMoreProspectDetails}>{prospectsLiveLoading ? 'Loading live details…' : 'Load more live prospect details'}</button>}
+      {prospectsLiveError && <p role="alert" className="mt-2 text-sm text-accent">Live details unavailable: {prospectsLiveError}</p>}
       {prospects.items.length < prospects.total && <button className="btn mt-4" onClick={async () => { try { const next = await api(`/api/crm/prospects?limit=25&offset=${prospects.items.length}`); setProspects((current) => ({ total: next.total, items: [...current.items, ...next.items] })); } catch (err) { notify(err.message, 'error'); } }}>Load more saved businesses</button>}</>}
     </>}
 

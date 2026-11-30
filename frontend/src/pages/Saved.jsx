@@ -11,28 +11,70 @@ export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false
   const [query, setQuery] = useState('');
   const [data, setData] = useState({ total: 0, items: [], offset: 0, size: 25 });
   const [state, setState] = useState({ loading: true, error: '' });
+  const [enriching, setEnriching] = useState(false);
+  const [detailsError, setDetailsError] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
   const [selected, setSelected] = useState(new Set());
   const loadRequest = useRef(0);
+  const controllerRef = useRef(null);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedQuery(query), 250);
+    return () => clearTimeout(timer);
+  }, [query]);
+
+  const enrich = useCallback(async (items, requestId, signal) => {
+    if (!items.length) return;
+    setEnriching(true);
+    setDetailsError('');
+    try {
+      for (let start = 0; start < items.length; start += 10) {
+        const batch = items.slice(start, start + 10);
+        const result = await api('/api/leads/details', { method: 'POST', body: { lead_ids: batch.map((item) => item.id) }, signal });
+        if (requestId !== loadRequest.current) return;
+        const byId = new Map(result.items.map((item) => [item.id, item]));
+        setData((current) => ({ ...current, items: current.items.map((item) => byId.has(item.id) ? { ...item, ...byId.get(item.id) } : item) }));
+      }
+    } catch (error) {
+      if (error.name !== 'AbortError' && requestId === loadRequest.current) setDetailsError(error.message);
+    } finally {
+      if (requestId === loadRequest.current) setEnriching(false);
+    }
+  }, []);
 
   const load = useCallback(async () => {
     const requestId = ++loadRequest.current;
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
     setState({ loading: true, error: '' });
+    setEnriching(false);
+    setDetailsError('');
     try {
-      const params = new URLSearchParams({ limit: String(size), offset: String(offset), q: query });
-      const d = await api(`/api/leads?${params}`);
+      const params = new URLSearchParams({ limit: String(size), offset: String(offset), q: debouncedQuery });
+      const d = await api(`/api/leads?${params}`, { signal: controller.signal });
       if (requestId !== loadRequest.current) return;
       if (!d.items.length && offset > 0) { setOffset(Math.max(0, offset - size)); return; }
       setData({ ...d, offset, size });
       setState({ loading: false, error: '' });
+      void enrich(d.items.filter((item) => !Object.hasOwn(item, 'place')).slice(0, 10), requestId, controller.signal);
     } catch (e) {
-      if (requestId === loadRequest.current) setState({ loading: false, error: e.message });
+      if (e.name !== 'AbortError' && requestId === loadRequest.current) setState({ loading: false, error: e.message });
     }
-  }, [size, offset, query]);
+  }, [size, offset, debouncedQuery, enrich]);
   useEffect(() => { load(); }, [load]);
+  useEffect(() => () => { ++loadRequest.current; controllerRef.current?.abort(); }, []);
+
+  const remaining = data.items.filter((item) => !Object.hasOwn(item, 'place'));
+  const loadRemaining = () => {
+    if (!enriching && remaining.length && controllerRef.current) {
+      void enrich(remaining, loadRequest.current, controllerRef.current.signal);
+    }
+  };
 
   const rows = useMemo(() => data.items.map((it) => ({
     key: it.place_id, id: it.id, company_id: it.company_id, notes: it.notes, stale: !!it.stale, error: it.error,
-    place_id: it.place_id, name: it.place?.name || '', phone: it.place?.phone || '', phone_tel: it.place?.phone_tel || '',
+    place_id: it.place_id, details_pending: !Object.hasOwn(it, 'place'), name: it.place?.name || it.company_name || '', phone: it.place?.phone || '', phone_tel: it.place?.phone_tel || '',
     website: it.place?.website || '', website_availability: it.place?.website_availability || 'unknown',
     rating: it.place?.rating ?? null, review_count: it.place?.review_count ?? null, business_status: it.place?.business_status || 'UNKNOWN',
     address: it.place?.address || '',
@@ -77,7 +119,7 @@ export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false
 
   return (
     <>
-      <PageHeader title="Saved leads">Your shortlist. Business details are fetched live from Google whenever this page loads.</PageHeader>
+      <PageHeader title="Saved leads">Your shortlist appears immediately. Live Google details load for the first 10 listings; load more when you need them.</PageHeader>
 
       <input className="field mb-5 max-w-sm" type="search" aria-label="Filter saved leads" placeholder="Filter by CRM details or Place ID" value={query} onChange={(e) => { setQuery(e.target.value); setOffset(0); setSelected(new Set()); }} />
 
@@ -89,6 +131,14 @@ export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false
             <p className="mt-0.5 text-muted">{state.error}</p>
           </div>
           <button className="btn h-8" onClick={load}>Try again</button>
+        </div>
+      )}
+
+      {!state.loading && data.items.length > 0 && (
+        <div className="mb-4 flex flex-wrap items-center gap-3 text-sm text-muted" role="status">
+          {enriching ? <><Loader2 size={16} className="animate-spin" /> Loading live business details…</> : remaining.length ? <>{remaining.length} listing{remaining.length === 1 ? '' : 's'} awaiting live details.</> : 'Live details loaded for this page.'}
+          {!enriching && remaining.length > 0 && <button className="btn h-9" onClick={loadRemaining}>Load remaining live details</button>}
+          {detailsError && <span className="text-accent">{detailsError} Try loading the remaining details again.</span>}
         </div>
       )}
 
@@ -104,7 +154,7 @@ export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false
             footer={<>Business data provided by <span translate="no" className="whitespace-nowrap font-normal">Google Maps</span>. Search, filter and sort apply to the leads on this page.</>}
             empty={null}
             actions={(visibleRows) => <>
-              <button className="btn" onClick={load} disabled={state.loading} aria-label="Refresh from Google">
+              <button className="btn" onClick={load} disabled={state.loading} aria-label="Refresh saved leads">
                 {state.loading ? <Loader2 size={16} className="animate-spin" /> : <RefreshCw size={16} />}
               </button>
               <ExportMenu notify={notify} scopes={[

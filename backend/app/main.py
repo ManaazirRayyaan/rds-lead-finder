@@ -1,8 +1,10 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import asyncio
 import logging
 from pathlib import Path
 import re
+from time import perf_counter
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
@@ -33,7 +35,7 @@ from .automation import router as automation_router
 from .db import SessionLocal, get_db
 from .models import Company, Lead
 from .places import PlacesClient, PlacesError
-from .schemas import BulkDelete, ExportRequest, LeadOut, LoginRequest, NotesUpdate, SaveRequest, SearchRequest
+from .schemas import BulkDelete, ExportRequest, LeadDetailsRequest, LeadOut, LoginRequest, NotesUpdate, SaveRequest, SearchRequest
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
@@ -59,15 +61,21 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition", "X-Export-Count"],
+    expose_headers=["Content-Disposition", "X-Export-Count", "Server-Timing"],
 )
 
 
 @app.middleware("http")
 async def prevent_places_caching(request: Request, call_next):
+    started = perf_counter()
     response = await call_next(request)
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
+        duration_ms = (perf_counter() - started) * 1000
+        prior = response.headers.get("Server-Timing")
+        response.headers["Server-Timing"] = f"{prior}, total;dur={duration_ms:.1f}" if prior else f"total;dur={duration_ms:.1f}"
+        if request.url.path in {"/api/leads", "/api/leads/details"}:
+            logger.info("performance path=%s method=%s status=%s total_ms=%.1f", request.url.path, request.method, response.status_code, duration_ms)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -194,56 +202,66 @@ def save_leads(body: SaveRequest, user: dict = Depends(actor), db: Session = Dep
 
 
 @api.get("/leads", dependencies=[Depends(sales_access)])
-async def list_leads(
+def list_leads(
     q: str = Query(default="", max_length=200),
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     user: dict = Depends(actor),
-    client: PlacesClient = Depends(places),
+    db: Session = Depends(get_db),
 ):
-    """One page of saved leads. Only this page is fetched live from Google."""
-    def load():
+    """Fast, CRM-owned first pass. Live Google fields are requested explicitly."""
+    started = perf_counter()
+    stmt = select(Lead).outerjoin(Company, Lead.company_id == Company.id)
+    if user["role"] == "sales_executive":
+        stmt = stmt.where(Company.assigned_to == user["username"])
+    if q.strip():
+        needle = f"%{q.strip()}%"
+        stmt = stmt.where(or_(Lead.notes.ilike(needle), Company.name.ilike(needle),
+                              Company.email.ilike(needle), Company.city.ilike(needle),
+                              Company.tags.ilike(needle), Lead.place_id.ilike(needle)))
+    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    rows = db.execute(
+        stmt.with_only_columns(Lead, Company.name, Company.crm_saved)
+        .order_by(Lead.created_at.desc(), Lead.id.desc()).offset(offset).limit(limit)
+    ).all()
+    items = []
+    for row, company_name, crm_saved in rows:
+        item = LeadOut.model_validate(row).model_dump(mode="json")
+        item["company_id"] = row.company_id if crm_saved else None
+        item["is_saved_to_crm"] = item["company_id"] is not None
+        item["company_name"] = company_name if crm_saved else ""
+        items.append(item)
+    logger.info("saved_leads_page db_ms=%.1f total=%s returned=%s", (perf_counter() - started) * 1000, total, len(items))
+    return {"total": total, "items": items}
+
+
+@api.post("/leads/details", dependencies=[Depends(sales_access)])
+async def lead_details(body: LeadDetailsRequest, user: dict = Depends(actor), client: PlacesClient = Depends(places)):
+    """One bounded, authorized batch of live Places details; never persisted."""
+    wanted = list(dict.fromkeys(body.lead_ids))
+
+    def visible_rows():
         with SessionLocal() as db:
-            stmt = select(Lead).outerjoin(Company, Lead.company_id == Company.id)
+            stmt = select(Lead.id, Lead.place_id).outerjoin(Company, Lead.company_id == Company.id).where(Lead.id.in_(wanted))
             if user["role"] == "sales_executive":
                 stmt = stmt.where(Company.assigned_to == user["username"])
-            if q.strip():
-                needle = f"%{q.strip()}%"
-                stmt = stmt.where(or_(Lead.notes.ilike(needle), Company.name.ilike(needle),
-                                      Company.email.ilike(needle), Company.city.ilike(needle),
-                                      Company.tags.ilike(needle), Lead.place_id.ilike(needle)))
-            total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-            rows = db.scalars(stmt.order_by(Lead.created_at.desc(), Lead.id.desc()).offset(offset).limit(limit)).all()
-            company_ids = {row.company_id for row in rows if row.company_id}
-            crm_ids = set(db.scalars(select(Company.id).where(Company.id.in_(company_ids), Company.crm_saved.is_(True)))) if company_ids else set()
-            items = []
-            for row in rows:
-                item = LeadOut.model_validate(row).model_dump(mode="json")
-                item["company_id"] = row.company_id if row.company_id in crm_ids else None
-                item["is_saved_to_crm"] = item["company_id"] is not None
-                items.append(item)
-            return total, items
+            return dict(db.execute(stmt).all())
 
-    total, rows = await run_in_threadpool(load)
-
-    import asyncio
-
-    details = await asyncio.gather(*(client.details(r["place_id"]) for r in rows), return_exceptions=True)
+    lookup = await run_in_threadpool(visible_rows)
+    if len(lookup) != len(wanted):
+        raise HTTPException(404, "One or more saved leads were not found.")
+    started = perf_counter()
+    details = await asyncio.gather(*(client.details(lookup[lead_id]) for lead_id in wanted), return_exceptions=True)
     items = []
-    for row, det in zip(rows, details):
-        # A failed upstream request affects every row, so surface it to the UI
-        # instead of rendering a full page of identical per-row errors. A 404
-        # is already represented by details() as a stale listing (None).
-        if isinstance(det, PlacesError):
-            raise det
-        if isinstance(det, Exception):
-            row["error"] = getattr(det, "message", "Could not load details from Google.")
-            row["place"] = None
-        else:
-            row["place"] = det
-            row["stale"] = det is None
-        items.append(row)
-    return {"total": total, "items": items}
+    for lead_id, detail in zip(wanted, details):
+        if isinstance(detail, PlacesError):
+            raise detail
+        if isinstance(detail, Exception):
+            logger.exception("Unexpected Places detail failure for saved lead", exc_info=detail)
+            raise PlacesError("Could not load details from Google.") from detail
+        items.append({"id": lead_id, "place": detail, "stale": detail is None})
+    logger.info("saved_leads_details places_ms=%.1f count=%s", (perf_counter() - started) * 1000, len(items))
+    return {"items": items}
 
 
 @api.patch("/leads/{lead_id}", dependencies=[Depends(sales_access)])

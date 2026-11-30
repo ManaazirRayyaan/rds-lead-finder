@@ -51,11 +51,21 @@ export default function Settings({ section, status, theme, setTheme, username, r
 
   const load = useCallback(async () => {
     try {
-      const [p, b, g, w] = await Promise.all([api('/api/crm/settings/profile'), api('/api/crm/settings/business'), api('/api/crm/gmail/status'), api('/api/crm/whatsapp/status')]);
-      setProfile(p); setBusiness(b); setGmail(g); setWhatsapp(w); onProfileChanged(p.display_name || username);
-      setWaForm((old) => ({ ...old, meta_business_id: w.meta_business_id, waba_id: w.waba_id, phone_number_id: w.phone_number_id, graph_version: w.graph_version }));
+      const [p, b, g, w] = await Promise.all([
+        tab === 'My profile' ? api('/api/crm/settings/profile') : null,
+        tab === 'Business settings' ? api('/api/crm/settings/business') : null,
+        tab === 'Gmail integration' ? api('/api/crm/gmail/status') : null,
+        ['WhatsApp integration', 'Automation settings'].includes(tab) ? api('/api/crm/whatsapp/status') : null,
+      ]);
+      if (p) { setProfile(p); onProfileChanged(p.display_name || username); }
+      if (b) setBusiness(b);
+      if (g) setGmail(g);
+      if (w) {
+        setWhatsapp(w);
+        setWaForm((old) => ({ ...old, meta_business_id: w.meta_business_id, waba_id: w.waba_id, phone_number_id: w.phone_number_id, graph_version: w.graph_version }));
+      }
     } catch (e) { setFeedback(e.message); }
-  }, [onProfileChanged, username]);
+  }, [onProfileChanged, tab, username]);
   useEffect(() => { void load(); }, [load]);
 
   const act = async (fn, message) => {

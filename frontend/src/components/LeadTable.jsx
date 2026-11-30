@@ -56,7 +56,7 @@ export default function LeadTable({ rows, selected, setSelected, savedIds, loadi
   const savingRef = useRef(new Set());
   const allRef = useRef(null);
 
-  const live = rows.filter((r) => !r.stale && !r.error);
+  const live = rows.filter((r) => !r.stale && !r.error && !r.details_pending);
   const withSite = live.filter((r) => r.website_availability === 'has_website').length;
   const noSite = live.filter((r) => r.website_availability === 'no_website_reported').length;
 
@@ -134,7 +134,8 @@ export default function LeadTable({ rows, selected, setSelected, savedIds, loadi
                   <input type="checkbox" className="h-5 w-5 accent-[rgb(var(--accent))]" aria-label={`Select ${r.name || r.key}`} checked={selected.has(r.key)} onChange={() => toggle(r.key)} />
                 </label>
                 <div className="min-w-0 flex-1 pt-2">
-                  <p className="break-words font-semibold">{r.stale ? 'Listing no longer found on Google' : r.error ? `Couldn’t load: ${r.error}` : r.name || 'Unnamed business'}</p>
+                  <p className="break-words font-semibold">{r.stale ? 'Listing no longer found on Google' : r.error ? `Couldn’t load: ${r.error}` : r.details_pending ? r.name || `Saved listing · ${r.place_id}` : r.name || 'Unnamed business'}</p>
+                  {r.details_pending && <p className="mt-1 text-xs text-muted">Live details not loaded yet</p>}
                   {savedIds?.has(r.key) && <span className="mt-1 inline-block rounded-full bg-accent/10 px-2 py-0.5 text-xs font-medium text-accent">Saved</span>}
                 </div>
               </div>
@@ -180,7 +181,8 @@ export default function LeadTable({ rows, selected, setSelected, savedIds, loadi
                   <td className="min-w-[210px] max-w-[260px] break-words px-4 py-3.5">
                     {r.stale ? <span className="text-muted">Listing no longer found on Google</span>
                       : r.error ? <span className="text-muted">Couldn’t load: {r.error}</span>
-                      : <span className="font-semibold">{r.name}</span>}
+                      : <span className="font-semibold">{r.name || (r.details_pending ? `Saved listing · ${r.place_id}` : 'Unnamed business')}</span>}
+                    {r.details_pending && <span className="mt-1 block text-xs text-muted">Live details not loaded yet</span>}
                     {savedIds?.has(r.key) && <span className="ml-2 rounded-full bg-accent/10 px-2 py-0.5 text-[11px] font-medium text-accent">Saved</span>}
                   </td>
                   <td className="whitespace-nowrap px-4 py-3.5">

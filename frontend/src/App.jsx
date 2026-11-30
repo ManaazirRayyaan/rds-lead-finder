@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, AlertCircle } from 'lucide-react';
 import { api, store } from './api';
 import Sidebar from './components/Sidebar';
@@ -6,15 +6,30 @@ import RouteTransition from './components/RouteTransition';
 import Dashboard from './pages/Dashboard';
 import Legal from './pages/Legal';
 import Login from './pages/Login';
-import Search from './pages/Search';
-import Saved from './pages/Saved';
-import Settings from './pages/Settings';
-import CRM from './pages/CRM';
-import Communications, { TemplateLibrary } from './pages/Communications';
-import SalesAutomation from './pages/SalesAutomation';
 import { DEFAULT_SEARCH_PARAMS, normalizeSearchParams, validateSearchFilters } from './searchFilters';
 
+const Search = lazy(() => import('./pages/Search'));
+const Saved = lazy(() => import('./pages/Saved'));
+const Settings = lazy(() => import('./pages/Settings'));
+const CRM = lazy(() => import('./pages/CRM'));
+const Communications = lazy(() => import('./pages/Communications'));
+const TemplateLibrary = lazy(() => import('./pages/Communications').then((module) => ({ default: module.TemplateLibrary })));
+const SalesAutomation = lazy(() => import('./pages/SalesAutomation'));
+
 const ROUTES = ['dashboard', 'search', 'saved', 'companies', 'contacts', 'pipeline', 'communications', 'templates', 'tasks', 'team', 'automation', 'settings', 'terms', 'privacy'];
+
+async function loadIdentity(username) {
+  const [roleResult, profileResult] = await Promise.allSettled([
+    api('/api/crm/me'), api('/api/crm/settings/profile'),
+  ]);
+  for (const result of [roleResult, profileResult]) {
+    if (result.status === 'rejected' && result.reason.status === 401) throw result.reason;
+  }
+  return {
+    role: roleResult.status === 'fulfilled' ? roleResult.value.role : '',
+    displayName: profileResult.status === 'fulfilled' ? profileResult.value.display_name || username : username,
+  };
+}
 
 function useHash() {
   const read = () => {
@@ -90,12 +105,9 @@ export default function App() {
   const checkAuth = useCallback(async () => {
     try {
       const user = await api('/api/auth/me');
-      let nextRole = '';
-      let nextDisplayName = user.username;
-      try { nextRole = (await api('/api/crm/me')).role; } catch (error) { if (error.status === 401) throw error; }
-      try { nextDisplayName = (await api('/api/crm/settings/profile')).display_name || user.username; } catch (error) { if (error.status === 401) throw error; }
-      setRole(nextRole);
-      setDisplayName(nextDisplayName);
+      const identity = await loadIdentity(user.username);
+      setRole(identity.role);
+      setDisplayName(identity.displayName);
       setAuth({ state: 'authenticated', username: user.username, message: '' });
     } catch (error) {
       setAuth({ state: 'unauthenticated', username: '', message: error.status === 401 ? '' : error.message });
@@ -110,10 +122,12 @@ export default function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const s = await api('/api/status');
+      const [s, ids] = await Promise.all([
+        api('/api/status'),
+        api('/api/leads/ids').catch((error) => { if (error.status === 403) return null; throw error; }),
+      ]);
       setStatus({ state: 'ok', ...s });
-      try { const ids = await api('/api/leads/ids'); setSavedIds(new Set(ids.place_ids)); }
-      catch (e) { if (e.status !== 403) throw e; }
+      if (ids) setSavedIds(new Set(ids.place_ids));
     } catch (e) {
       setStatus({ state: 'error', message: e.message, status: e.status });
     }
@@ -199,12 +213,9 @@ export default function App() {
   const rerun = (params) => { go('search'); runSearch(params); };
 
   const loggedIn = async (user) => {
-    let nextRole = '';
-    let nextDisplayName = user.username;
-    try { nextRole = (await api('/api/crm/me')).role; } catch (error) { if (error.status === 401) throw error; }
-    try { nextDisplayName = (await api('/api/crm/settings/profile')).display_name || user.username; } catch (error) { if (error.status === 401) throw error; }
-    setRole(nextRole);
-    setDisplayName(nextDisplayName);
+    const identity = await loadIdentity(user.username);
+    setRole(identity.role);
+    setDisplayName(identity.displayName);
     setAuth({ state: 'authenticated', username: user.username, message: '' });
     location.hash = 'dashboard';
   };
@@ -261,6 +272,7 @@ export default function App() {
       <main ref={mainRef} tabIndex={-1} className="flex min-w-0 flex-1 flex-col outline-none">
         <div className="mx-auto flex w-full max-w-[1440px] flex-1 flex-col px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
           <RouteTransition routeKey={routePath}>
+          <Suspense fallback={<div className="panel p-6 text-sm text-muted" role="status">Opening page…</div>}>
           {route === 'dashboard' && <Dashboard status={status} search={search} recent={recent} onRerun={rerun} go={go} />}
           {route === 'search' && <Search search={search} setSearch={setSearch} runSearch={runSearch} clearSearch={clearSearch} savedIds={savedIds} saveLeads={saveLeads} notify={notify} onAddToCRM={addToCRM} />}
           {route === 'saved' && <Saved notify={notify} onChanged={refresh} onAddToCRM={addToCRM} canDelete={['owner', 'sales_manager'].includes(role)} />}
@@ -271,6 +283,7 @@ export default function App() {
           {route === 'settings' && <Settings section={recordId} status={status} theme={theme} setTheme={setTheme} username={auth.username} role={role} onLogout={logout} onProfileChanged={setDisplayName} />}
           {route === 'terms' && <Legal type="terms" />}
           {route === 'privacy' && <Legal type="privacy" />}
+          </Suspense>
           </RouteTransition>
           <footer className="mt-14 flex flex-wrap gap-4 border-t border-line pt-5 text-xs text-muted">
             <a href="#terms" className="hover:text-ink hover:underline">Terms of use</a>

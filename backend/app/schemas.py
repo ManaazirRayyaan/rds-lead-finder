@@ -50,6 +50,10 @@ class SaveRequest(BaseModel):
     place_ids: list[PlaceId] = Field(min_length=1, max_length=200)
 
 
+class LeadDetailsRequest(BaseModel):
+    lead_ids: list[Annotated[int, Field(ge=1)]] = Field(min_length=1, max_length=10)
+
+
 class NotesUpdate(BaseModel):
     notes: str = Field(max_length=5000)
 

@@ -385,17 +385,24 @@ def companies(q: str = Query(default="", max_length=200), user: dict = Depends(a
 
 
 @router.get("/prospects")
-async def prospects(request: Request, limit: int = Query(default=25, ge=1, le=100), offset: int = Query(default=0, ge=0), user: dict = Depends(actor), db: Session = Depends(get_db)):
+async def prospects(request: Request, limit: int = Query(default=25, ge=1, le=100), offset: int = Query(default=0, ge=0), include_live: bool = False, user: dict = Depends(actor), db: Session = Depends(get_db)):
     stmt = select(Company).where(Company.place_id.is_not(None), Company.crm_saved.is_(True))
     if user["role"] == "sales_executive":
         stmt = stmt.where(Company.assigned_to == user["username"])
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     companies = db.scalars(stmt.order_by(Company.created_at.desc(), Company.id.desc()).offset(offset).limit(limit)).all()
-    details = await asyncio.gather(*(request.app.state.places.details(row.place_id) for row in companies), return_exceptions=True)
+    if include_live and len(companies) > 10:
+        raise HTTPException(422, "Load at most 10 live prospect details at a time.")
+    details = await asyncio.gather(*(request.app.state.places.details(row.place_id) for row in companies), return_exceptions=True) if include_live else [None] * len(companies)
+    company_ids = [row.id for row in companies]
+    leads = db.execute(select(Lead.company_id, Lead.id, Lead.contact_id).where(Lead.company_id.in_(company_ids))).all() if company_ids else []
+    lead_by_company = {}
+    for company_id, lead_id, contact_id in leads:
+        lead_by_company.setdefault(company_id, (lead_id, contact_id))
     items = []
     for row, detail in zip(companies, details):
-        lead = db.scalar(select(Lead).where(Lead.company_id == row.id))
-        items.append({**_out(row), "lead_id": lead.id if lead else None, "contact_id": lead.contact_id if lead else None,
+        lead_id, contact_id = lead_by_company.get(row.id, (None, None))
+        items.append({**_out(row), "lead_id": lead_id, "contact_id": contact_id, "live_loaded": include_live,
                       "live_place": detail if isinstance(detail, dict) else None,
                       "live_error": detail.message if isinstance(detail, PlacesError) else None})
     return {"total": total, "items": items}

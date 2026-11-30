@@ -294,9 +294,11 @@ def test_save_dedupe_notes_list_export_delete(logged_in):
     listing = client.get("/api/leads").json()
     assert listing["total"] == 3
     first = listing["items"][0]
-    assert first["place"]["name"] == "Bright Teeth"
-    assert listing["items"][2]["place"]["rating"] == 4.6
-    assert listing["items"][2]["place"]["review_count"] == 1234
+    assert "place" not in first and not urls
+    details = client.post("/api/leads/details", json={"lead_ids": [row["id"] for row in listing["items"]]}).json()["items"]
+    assert details[0]["place"]["name"] == "Bright Teeth"
+    assert details[2]["place"]["rating"] == 4.6
+    assert details[2]["place"]["review_count"] == 1234
     client.patch(f"/api/leads/{first['id']}", json={"notes": "call Monday"})
     assert client.get("/api/leads?q=monday").json()["total"] == 1
 
@@ -321,14 +323,33 @@ def test_save_dedupe_notes_list_export_delete(logged_in):
 def test_stale_place_flagged(logged_in):
     client = logged_in
     client.post("/api/leads", json={"place_ids": ["ZZ"]})
-    item = client.get("/api/leads").json()["items"][0]
+    lead_id = client.get("/api/leads").json()["items"][0]["id"]
+    item = client.post("/api/leads/details", json={"lead_ids": [lead_id]}).json()["items"][0]
     assert item["stale"] is True and item["place"] is None
+
+
+def test_live_details_are_bounded_deduplicated_and_authorized(logged_in):
+    saved = logged_in.post("/api/leads", json={"place_ids": ["A1", "B2"]}).json()["records"]
+    lead_id = saved[0]["lead_id"]
+    urls.clear()
+    assert logged_in.post("/api/leads/details", json={"lead_ids": list(range(1, 12))}).status_code == 422
+    assert logged_in.post("/api/leads/details", json={"lead_ids": [lead_id, 999999]}).status_code == 404
+    assert not urls
+    result = logged_in.post("/api/leads/details", json={"lead_ids": [lead_id, lead_id]})
+    assert result.status_code == 200
+    assert len(result.json()["items"]) == 1
+    assert result.json()["items"][0]["place"]["name"] == "Smile Dental"
+    assert len(urls) == 1
+    logged_in.post("/api/auth/logout")
+    assert logged_in.post("/api/leads/details", json={"lead_ids": [lead_id]}).status_code == 401
+    assert len(urls) == 1
 
 
 def test_upstream_detail_errors_are_reported(logged_in):
     client = logged_in
     client.post("/api/leads", json={"place_ids": ["ERR"]})
-    response = client.get("/api/leads")
+    lead_id = client.get("/api/leads").json()["items"][0]["id"]
+    response = client.post("/api/leads/details", json={"lead_ids": [lead_id]})
     assert response.status_code == 502
     assert "temporary failure" in response.json()["detail"]
 
@@ -336,14 +357,16 @@ def test_upstream_detail_errors_are_reported(logged_in):
 def test_place_id_path_is_encoded_and_bad_google_json_is_reported(logged_in):
     client = logged_in
     client.post("/api/leads", json={"place_ids": ["a/b?c"]})
-    assert client.get("/api/leads").status_code == 200
+    lead_id = client.get("/api/leads").json()["items"][0]["id"]
+    assert client.post("/api/leads/details", json={"lead_ids": [lead_id]}).status_code == 200
     assert "%2F" in urls[-1] and "%3F" in urls[-1]
 
     with SessionLocal() as db:
         db.execute(delete(Lead))
         db.add(Lead(place_id="MAL", notes=""))
         db.commit()
-    response = client.get("/api/leads")
+    lead_id = client.get("/api/leads").json()["items"][0]["id"]
+    response = client.post("/api/leads/details", json={"lead_ids": [lead_id]})
     assert response.status_code == 502
     assert response.json()["detail"] == "Google Places returned an invalid response."
 
@@ -518,7 +541,10 @@ def test_bookmarks_remain_distinct_from_crm_and_conversion_reuses_company(logged
     assert all(item["company_id"] is None for item in logged_in.get("/api/leads").json()["items"])
     linked = logged_in.post("/api/crm/companies/from-place", json={"place_id": "A1"}).json()
     assert logged_in.post("/api/crm/companies/from-place", json={"place_id": "A1"}).json()["id"] == linked["id"]
-    overview = logged_in.get("/api/crm/prospects").json()
+    quick_overview = logged_in.get("/api/crm/prospects").json()
+    assert all(item["live_place"] is None for item in quick_overview["items"])
+    assert not urls
+    overview = logged_in.get("/api/crm/prospects?include_live=true").json()
     assert overview["total"] == 1
     dental = next(row for row in overview["items"] if row["place_id"] == "A1")
     assert dental["live_place"]["name"] == "Smile Dental"

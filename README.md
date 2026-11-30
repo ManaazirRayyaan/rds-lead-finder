@@ -56,6 +56,8 @@ uvicorn app.main:app --reload --port 8000
 ```
 Run the tests (they use a temporary SQLite file and a fake Google transport, no key needed): `python -m pytest`
 
+Saved leads now load a fast CRM-only page followed by up to 10 live Google listing details. Use **Load remaining live details** for more rows; live fields are not stored or exported. See [PERFORMANCE.md](PERFORMANCE.md) for measurements, limits, and rollout notes.
+
 ### 3. Frontend
 ```bash
 cd frontend
