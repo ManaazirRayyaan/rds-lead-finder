@@ -221,10 +221,11 @@ export default function App() {
 
   const addToCRM = async (row) => {
     try {
-      if (row.company_id) {
-        await api(`/api/crm/companies/${row.company_id}?include_live=false`);
-        go(`companies/${row.company_id}`);
-        return { id: row.company_id };
+      const status = await api(`/api/crm/places/status?place_id=${encodeURIComponent(row.place_id)}`);
+      if (status.isSavedToCRM && status.crmCompanyId) {
+        setSearch((current) => ({ ...current, results: current.results.map((item) => item.place_id === row.place_id ? { ...item, company_id: status.crmCompanyId } : item) }));
+        go(`companies/${status.crmCompanyId}`);
+        return { id: status.crmCompanyId };
       }
       const company = await api('/api/crm/companies/from-place', { method: 'POST', body: { place_id: row.place_id } });
       setSearch((current) => ({ ...current, results: current.results.map((item) => item.place_id === row.place_id ? { ...item, company_id: company.id } : item) }));

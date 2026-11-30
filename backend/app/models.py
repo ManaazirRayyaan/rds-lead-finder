@@ -80,6 +80,8 @@ class Company(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(255), default="")
     place_id: Mapped[str | None] = mapped_column(String(255), unique=True, index=True, nullable=True)
+    # A legacy Place-ID placeholder is not a converted CRM company.
+    crm_saved: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
     website: Mapped[str] = mapped_column(String(500), default="")
     industry: Mapped[str] = mapped_column(String(150), default="")
     category: Mapped[str] = mapped_column(String(150), default="", server_default="")

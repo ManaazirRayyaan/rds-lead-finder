@@ -99,9 +99,9 @@ If you deploy only the FastAPI backend to Vercel, set the Vercel project's **Roo
 - `ENABLE_API_DOCS=false`
 - `CORS_ORIGINS`: the exact frontend URL, such as `https://your-frontend.vercel.app`
 
-Run `alembic upgrade head` using a **direct, non-pooled** PostgreSQL connection before deploying these CRM routes. Revision `0007` adds account settings, consent evidence, encrypted WhatsApp integration, webhook/event records, and discovery campaigns; `0008` adds WhatsApp idempotency keys; `0009` adds optional export-provenance fields without changing saved leads. The earlier revisions were tested on an isolated Neon branch with 60 saved leads; production remains unmigrated. Back up production and test the deployment against a staging branch before rollout. For the supplied separate frontend project, `frontend/vercel.json` proxies `/api/*` to the production backend so authentication remains same-origin. Update that rewrite destination if the backend project domain changes. Set `PUBLIC_BASE_URL` to the frontend's browser-facing origin for Gmail OAuth and Meta webhook URL; see the [integration guide](INTEGRATION_SETUP.md).
+Run `alembic upgrade head` using a **direct, non-pooled** PostgreSQL connection before deploying new CRM routes. Revision `0011` adds `crm_saved`, preserving every row and relationship while classifying only completely empty, unreferenced legacy Place-ID company shells as bookmarks. Back up production and test migrations on a staging branch before rollout. For the supplied separate frontend project, `frontend/vercel.json` proxies `/api/*` to the production backend so authentication remains same-origin. Update that rewrite destination if the backend project domain changes. Set `PUBLIC_BASE_URL` to the frontend's browser-facing origin for Gmail OAuth and Meta webhook URL; see the [integration guide](INTEGRATION_SETUP.md).
 
-Saving a Maps lead creates or reuses a CRM company keyed by Place ID and opens its profile. Maps listing details are displayed live, not stored. If an independently obtained email or phone and its source/permission basis are entered on the company, the CRM creates or reuses one linked business contact with an empty person name. Opening a contact or company prepares editable email and WhatsApp drafts; nothing is sent automatically. Outbound drafts use RDS-entered company names, never a live Maps listing name. WhatsApp Cloud API sending additionally requires approved Meta templates, complete dated consent evidence, a connected integration, and explicit owner activation; it is disabled by default.
+Bookmarking a Maps lead saves its Place ID without creating a CRM company. **Save to CRM** explicitly creates or reuses the canonical company keyed by Place ID; `/api/crm/places/status` reports the persistent conversion state. Maps listing details appear in a field-by-field, read-only live layer and are not stored. The editable CRM layer accepts independently sourced details with provenance, and the enrichment interface can fill only missing values from a configured, storage-authorized provider. No independent provider is bundled or configured by default. If an independently obtained email or phone and its source/permission basis are entered on the company, the CRM creates or reuses one linked business contact with an empty person name. Opening a contact or company prepares editable email and WhatsApp drafts; nothing is sent automatically. Outbound drafts use an independently sourced CRM business name, never a live Maps listing name. WhatsApp Cloud API sending additionally requires approved Meta templates, complete dated consent evidence, a connected integration, and explicit owner activation; it is disabled by default.
 
 ## API
 
@@ -113,11 +113,13 @@ Saving a Maps lead creates or reuses a CRM company keyed by Place ID and opens i
 | POST | `/api/search` | Text Search with pagination, deduped by Place ID |
 | GET | `/api/leads?limit=&offset=&q=` | Saved leads page with live details (`q` searches notes) |
 | GET | `/api/leads/ids` | Saved Place IDs |
-| POST | `/api/leads` | Save Place IDs and idempotently link CRM companies/contacts |
+| POST | `/api/leads` | Bookmark Place IDs without converting them into CRM companies |
 | PATCH / DELETE | `/api/leads/{id}` | Edit notes / remove |
 | POST | `/api/leads/bulk-delete` | Remove several |
 | POST | `/api/export` | `format` csv or xlsx; `scope` results, selected, saved, saved_selected, companies, companies_selected, contacts, or contacts_selected. Selected scopes accept matching IDs; `q` filters saved/CRM scopes. |
 | GET/POST/PATCH | `/api/crm/companies`, `/contacts`, `/deals`, `/tasks`, `/stages`, `/users` | CRM foundation with role checks |
+| GET | `/api/crm/places/status?place_id=` | Authoritative saved-to-CRM status and company ID |
+| POST | `/api/crm/companies/from-place` | Idempotently convert a Place ID to a CRM company |
 | GET | `/api/crm/dashboard` | Counts from persisted records |
 | GET | `/api/crm/prospects` | Saved CRM businesses with live Places details |
 | GET/POST/PATCH/DELETE | `/api/crm/templates` | Persistent email and WhatsApp templates |

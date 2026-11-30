@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .auth import password_hash, require_user
+from .business_details import apply_authorized_enrichment, authorized_company_name, independent_source, resolve_business_details
 from .config import get_settings
 from .db import get_db
 from .models import Activity, Company, Contact, CRMTask, CRMUser, Deal, EmailMessage, Lead, PipelineStage
@@ -46,7 +47,7 @@ def lead_manager_access(user: dict = Depends(actor)) -> None:
 
 def _visible_company(db: Session, company_id: int, user: dict) -> Company:
     company = db.get(Company, company_id)
-    if not company or (user["role"] == "sales_executive" and company.assigned_to != user["username"]):
+    if not company or not company.crm_saved or (user["role"] == "sales_executive" and company.assigned_to != user["username"]):
         raise HTTPException(404, "Company not found.")
     return company
 
@@ -66,7 +67,7 @@ def _out(row):
 def _business_contact(db: Session, company: Company, user: dict, previous: tuple[str, str] = ("", "")) -> Contact | None:
     """Mirror only RDS-entered company details, never live Google fields."""
     row = db.scalar(select(Contact).where(Contact.company_id == company.id, Contact.contact_type == "business"))
-    if not company.contact_data_source.strip() or not (company.email.strip() or company.phone.strip()):
+    if not independent_source(company.contact_data_source) or not (company.email.strip() or company.phone.strip()):
         return row
     if row is None:
         if company.email.strip():
@@ -104,13 +105,19 @@ def _check_independent_company_sources(data: dict) -> None:
 
 
 def link_saved_place(db: Session, place_id: str, user: dict) -> tuple[Lead, Company, Contact | None, bool]:
-    """Idempotently link a Place ID to CRM without persisting Places content."""
+    """Explicitly convert a Place ID to CRM, reusing legacy placeholders."""
     company = db.scalar(select(Company).where(Company.place_id == place_id))
     if company is None:
-        company = Company(place_id=place_id, source="Google Maps Place ID", assigned_to=user["username"])
+        company = Company(place_id=place_id, source="Google Maps Place ID", assigned_to=user["username"], crm_saved=True)
         db.add(company)
         db.flush()
         _log(db, user, "company.created", "Linked Google Place ID; listing details not copied", company_id=company.id)
+    elif not company.crm_saved:
+        if user["role"] == "sales_executive" and company.assigned_to not in ("", user["username"]):
+            raise HTTPException(404, "Company not found.")
+        company.crm_saved = True
+        company.assigned_to = company.assigned_to or user["username"]
+        _log(db, user, "company.converted", "Saved lead promoted to CRM; listing details not copied", company_id=company.id)
     else:
         _visible_company(db, company.id, user)
     lead = db.scalar(select(Lead).where(Lead.place_id == place_id))
@@ -126,6 +133,22 @@ def link_saved_place(db: Session, place_id: str, user: dict) -> tuple[Lead, Comp
         contact = linked_contacts[0] if len(linked_contacts) == 1 else None
     lead.contact_id = contact.id if contact else None
     return lead, company, contact, created
+
+
+def bookmark_place(db: Session, place_id: str, user: dict) -> tuple[Lead, Company | None, bool]:
+    """Bookmark a Place ID without creating a CRM company or contact."""
+    company = db.scalar(select(Company).where(Company.place_id == place_id))
+    if company and company.crm_saved:
+        _visible_company(db, company.id, user)
+    lead = db.scalar(select(Lead).where(Lead.place_id == place_id))
+    created = lead is None
+    if lead is None:
+        lead = Lead(place_id=place_id, notes="", company_id=company.id if company else None)
+        db.add(lead)
+        db.flush()
+    elif company and lead.company_id is None:
+        lead.company_id = company.id
+    return lead, company if company and company.crm_saved else None, created
 
 
 class CompanyIn(BaseModel):
@@ -352,7 +375,7 @@ def update_user(user_id: int, body: UserPatch, user: dict = Depends(actor), db: 
 
 @router.get("/companies")
 def companies(q: str = Query(default="", max_length=200), user: dict = Depends(actor), db: Session = Depends(get_db)):
-    stmt = select(Company)
+    stmt = select(Company).where(Company.crm_saved.is_(True))
     if user["role"] == "sales_executive":
         stmt = stmt.where(Company.assigned_to == user["username"])
     if q.strip():
@@ -363,7 +386,7 @@ def companies(q: str = Query(default="", max_length=200), user: dict = Depends(a
 
 @router.get("/prospects")
 async def prospects(request: Request, limit: int = Query(default=25, ge=1, le=100), offset: int = Query(default=0, ge=0), user: dict = Depends(actor), db: Session = Depends(get_db)):
-    stmt = select(Company).where(Company.place_id.is_not(None))
+    stmt = select(Company).where(Company.place_id.is_not(None), Company.crm_saved.is_(True))
     if user["role"] == "sales_executive":
         stmt = stmt.where(Company.assigned_to == user["username"])
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
@@ -383,7 +406,9 @@ def create_company(body: CompanyIn, user: dict = Depends(actor), db: Session = D
     _allow(user, WRITE_ROLES)
     data = body.model_dump()
     _check_independent_company_sources(data)
-    if (data["email"].strip() or data["phone"].strip()) and len(data["contact_data_source"].strip()) < 3:
+    if data["source"] == "Google Maps Place ID" and not independent_source(data["profile_data_source"]):
+        raise HTTPException(422, "Record an independent source for a Google-linked company profile.")
+    if (data["email"].strip() or data["phone"].strip()) and (len(data["contact_data_source"].strip()) < 3 or not independent_source(data["contact_data_source"])):
         raise HTTPException(422, "Record the independent source and permission basis for company contact details.")
     if user["role"] == "sales_executive" or not data["assigned_to"]:
         data["assigned_to"] = user["username"]
@@ -397,19 +422,35 @@ def create_company(body: CompanyIn, user: dict = Depends(actor), db: Session = D
 
 
 @router.post("/companies/from-place", status_code=201)
-def company_from_place(body: PlaceLink, user: dict = Depends(actor), db: Session = Depends(get_db)):
+def company_from_place(body: PlaceLink, request: Request, user: dict = Depends(actor), db: Session = Depends(get_db)):
     _allow(user, WRITE_ROLES)
     place_id = body.place_id.strip()
     if not place_id:
         raise HTTPException(422, "Place ID is required.")
     try:
         lead, row, contact, _ = link_saved_place(db, place_id, user)
+        provider = getattr(request.app.state, "business_enrichment_provider", None)
+        if provider:
+            previous = (row.email.strip(), row.phone.strip())
+            result = provider.lookup(row)
+            changed = apply_authorized_enrichment(row, result) if result else set()
+            if changed:
+                contact = _business_contact(db, row, user, previous) or contact
+                _log(db, user, "company.enriched", ", ".join(sorted(changed)), company_id=row.id)
         db.commit()
     except IntegrityError:
         db.rollback()
         lead, row, contact, _ = link_saved_place(db, place_id, user)
         db.commit()
     return {**_out(row), "lead_id": lead.id, "contact_id": contact.id if contact else None}
+
+
+@router.get("/places/status")
+def place_crm_status(place_id: str = Query(min_length=1, max_length=255), user: dict = Depends(actor), db: Session = Depends(get_db)):
+    row = db.scalar(select(Company).where(Company.place_id == place_id, Company.crm_saved.is_(True)))
+    if row and user["role"] == "sales_executive" and row.assigned_to != user["username"]:
+        row = None
+    return {"isSavedToCRM": bool(row), "crmCompanyId": row.id if row else None}
 
 
 @router.get("/companies/{company_id}")
@@ -428,6 +469,8 @@ async def company_detail(company_id: int, request: Request, include_live: bool =
         "lead_id": lead.id if lead else None,
         "live_place": live_place,
         "live_error": live_error,
+        "resolved_details": resolve_business_details(row, live_place),
+        "outreach_name": authorized_company_name(row),
         "contacts": [_out(r) for r in db.scalars(select(Contact).where(Contact.company_id == row.id).order_by(Contact.created_at.desc()))],
         "deals": [_out(r) for r in db.scalars(select(Deal).where(Deal.company_id == row.id).order_by(Deal.created_at.desc()))],
         "tasks": [_out(r) for r in db.scalars(select(CRMTask).where(CRMTask.company_id == row.id).order_by(CRMTask.created_at.desc()))],
@@ -440,6 +483,11 @@ def update_company(company_id: int, body: CompanyPatch, user: dict = Depends(act
     _allow(user, WRITE_ROLES)
     row = _visible_company(db, company_id, user)
     changes = body.model_dump(exclude_unset=True)
+    profile_keys = {"name", "website", "industry", "category", "website_status", "address", "city", "state", "country"}
+    if row.place_id and profile_keys.intersection(changes):
+        resulting_source = changes.get("profile_data_source", row.profile_data_source) or ""
+        if any(changes.get(key) not in (None, "") for key in profile_keys.intersection(changes)) and not independent_source(resulting_source):
+            raise HTTPException(422, "Record an independent source for CRM business-profile details; live Google fields stay read-only.")
     _check_independent_company_sources({
         key: changes.get(key, getattr(row, key))
         for key in ("category", "website_status", "profile_data_source", "rating", "reviews_count", "operating_status", "metrics_data_source")
@@ -450,7 +498,7 @@ def update_company(company_id: int, body: CompanyPatch, user: dict = Depends(act
         resulting_email = changes.get("email", row.email) or ""
         resulting_phone = changes.get("phone", row.phone) or ""
         resulting_source = changes.get("contact_data_source", row.contact_data_source) or ""
-        if (resulting_email.strip() or resulting_phone.strip()) and len(resulting_source.strip()) < 3:
+        if (resulting_email.strip() or resulting_phone.strip()) and (len(resulting_source.strip()) < 3 or not independent_source(resulting_source)):
             raise HTTPException(422, "Record the independent source and permission basis for company contact details.")
     previous = (row.email.strip(), row.phone.strip())
     for key, value in changes.items():
@@ -554,7 +602,7 @@ async def contact_detail(contact_id: int, request: Request, user: dict = Depends
             pass
     return {
         **_out(row),
-        "company": _out(company) if company else None,
+        "company": {**_out(company), "outreach_name": authorized_company_name(company)} if company else None,
         "live_place": live_place,
         "lead_id": db.scalar(select(Lead.id).where(Lead.contact_id == row.id)),
         "deals": [_out(r) for r in db.scalars(select(Deal).where(Deal.contact_id == row.id))],
@@ -768,7 +816,7 @@ def add_note(body: NoteIn, user: dict = Depends(actor), db: Session = Depends(ge
 
 @router.get("/dashboard")
 def dashboard(user: dict = Depends(actor), db: Session = Depends(get_db)):
-    company_ids = select(Company.id)
+    company_ids = select(Company.id).where(Company.crm_saved.is_(True))
     if user["role"] == "sales_executive":
         company_ids = company_ids.where(Company.assigned_to == user["username"])
     open_deals = select(Deal).join(PipelineStage, Deal.stage_id == PipelineStage.id).where(PipelineStage.kind == "open", Deal.company_id.in_(company_ids)).subquery()

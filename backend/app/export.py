@@ -11,6 +11,7 @@ from openpyxl.utils import get_column_letter
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from .business_details import independent_source, profile_is_exportable
 from .models import CRMTask, Company, Contact, EmailMessage, Lead, WhatsAppMessage
 from .places import maps_link
 
@@ -58,7 +59,7 @@ def _safe_cell(value: object, column: str = "") -> str:
 def _visible_companies(db: Session, ids: set[int], user: dict) -> dict[int, Company]:
     if not ids:
         return {}
-    stmt = select(Company).where(Company.id.in_(ids))
+    stmt = select(Company).where(Company.id.in_(ids), Company.crm_saved.is_(True))
     if user["role"] == "sales_executive":
         stmt = stmt.where(Company.assigned_to == user["username"])
     return {company.id: company for company in db.scalars(stmt)}
@@ -96,9 +97,9 @@ def _row(lead=None, company=None, contact=None, *, place_id="", last=None, due=N
     cid = contact.id if contact else None
     coid = company.id if company else None
     business_contact = bool(contact and contact.contact_type == "business")
-    profile_allowed = bool(company and not _google_source(company.profile_data_source))
-    metrics_allowed = bool(company and company.metrics_data_source.strip() and not _google_source(company.metrics_data_source))
-    sourced = bool(company and company.contact_data_source.strip() and not _google_source(company.contact_data_source))
+    profile_allowed = bool(company and profile_is_exportable(company))
+    metrics_allowed = bool(company and independent_source(company.metrics_data_source))
+    sourced = bool(company and independent_source(company.contact_data_source))
     contact_allowed = bool(contact and not _google_source(contact.data_source))
     contact_sourced = bool(contact and contact.data_source.strip() and contact_allowed)
     followups = (due.get((coid, cid), []) + (due.get((coid, None), []) if cid else [])) if due else []
@@ -173,7 +174,7 @@ def collect_rows(db: Session, *, scope: str, user: dict, place_ids: list[str],
                                   Company.tags.ilike(needle), Lead.place_id.ilike(needle)))
         leads = db.scalars(stmt.order_by(Lead.created_at.desc(), Lead.id.desc()).limit(MAX_EXPORT_ROWS + 1)).all()
     elif scope in {"companies", "companies_selected"}:
-        stmt = select(Company)
+        stmt = select(Company).where(Company.crm_saved.is_(True))
         if user["role"] == "sales_executive":
             stmt = stmt.where(Company.assigned_to == user["username"])
         if scope == "companies_selected":

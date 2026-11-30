@@ -17,6 +17,42 @@ function Field({ label, value, onChange, type = 'text', required = false, ...res
   return <label className="block"><span className="label">{label}</span><input className="field" value={value ?? ''} onChange={(e) => onChange(e.target.value)} type={type} required={required} {...rest} /></label>;
 }
 
+const BUSINESS_FIELDS = [
+  ['name', 'Business name'], ['phone', 'Business phone'], ['website', 'Website'],
+  ['website_status', 'Website status'], ['category', 'Business category'],
+  ['rating', 'Rating'], ['reviews_count', 'Reviews count'], ['operating_status', 'Operating status'],
+  ['address', 'Full address'], ['city', 'City'], ['state', 'State / region'], ['country', 'Country'],
+  ['industry', 'Industry'], ['email', 'Business email'],
+];
+const statusLabel = { OPERATIONAL: 'Operational', CLOSED_TEMPORARILY: 'Temporarily closed', CLOSED_PERMANENTLY: 'Permanently closed', UNKNOWN: 'Unknown' };
+function detailValue(key, value) {
+  if (value == null || value === '') return 'Unknown';
+  if (key === 'website_status') return ({ has_website: 'Website listed', no_website_reported: 'No website reported by Google', listed: 'Website listed', not_listed: 'No website listed', unknown: 'Unknown' })[value] || 'Unknown';
+  if (key === 'operating_status') return statusLabel[value] || value;
+  if (key === 'reviews_count') return Number(value).toLocaleString();
+  if (key === 'rating') return `${Number(value).toFixed(1)} / 5`;
+  return String(value);
+}
+function BusinessDetails({ details }) {
+  if (!details) return null;
+  return <section aria-label="Business details" className="mt-5">
+    <h3 className="font-semibold">Business details</h3>
+    <p className="mt-1 text-xs text-muted">CRM-held values appear first. Google Maps values are fetched for this view, shown in the same fields, and never saved or used in outreach automatically.</p>
+    <dl className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+      {BUSINESS_FIELDS.map(([key, label]) => {
+        const item = details[key] || {};
+        const value = detailValue(key, item.value);
+        return <div key={key} className="min-w-0 rounded-xl border border-line bg-ink/[0.025] p-3">
+          <dt className="text-xs font-medium text-muted">{label}</dt>
+          <dd className="mt-1 break-words text-sm font-semibold">{key === 'website' && item.value ? <a href={item.value} target="_blank" rel="noopener noreferrer" className="text-accent underline">{value}</a> : value}</dd>
+          <p className="mt-1 text-[11px] text-muted">{item.source || 'Unavailable'}{item.source === 'Google Maps live' ? ' · read-only' : ''}</p>
+          {item.crm_value != null && item.crm_value !== '' && item.live_value != null && item.live_value !== '' && String(item.crm_value) !== String(item.live_value) && <p className="mt-1 break-words text-[11px] text-muted">Google Maps live: {detailValue(key, item.live_value)}</p>}
+        </div>;
+      })}
+    </dl>
+  </section>;
+}
+
 function IndependentDetailsFields({ form, setForm }) {
   const change = (key) => (event) => setForm((current) => ({ ...current, [key]: event.target.value }));
   return <>
@@ -131,7 +167,9 @@ export default function CRM({ section, recordId, notify, role, username }) {
     payload.rating = companyForm.rating === '' || companyForm.rating == null ? null : Number(companyForm.rating);
     payload.reviews_count = companyForm.reviews_count === '' || companyForm.reviews_count == null ? null : Number(companyForm.reviews_count);
     if (selected.place_id && !payload.name) delete payload.name;
-    const ok = await act(() => api(`/api/crm/companies/${selected.id}`, { method: 'PATCH', body: payload }), 'Company updated.');
+    const changes = Object.fromEntries(Object.entries(payload).filter(([key, value]) => String(value ?? '') !== String(selected[key] ?? '')));
+    if (!Object.keys(changes).length) { notify('No CRM changes to save.'); return; }
+    const ok = await act(() => api(`/api/crm/companies/${selected.id}`, { method: 'PATCH', body: changes }), 'Company updated.');
     if (ok) selectCompany(selected.id);
   };
   const createCompany = async (e) => {
@@ -219,32 +257,21 @@ export default function CRM({ section, recordId, notify, role, username }) {
       </form>}
       {selected ? <div className="space-y-5">
         <button className="text-sm text-accent hover:underline" onClick={() => { setSelected(null); location.hash = 'companies'; }}>← All companies</button>
-        <div className="panel p-5"><h2 className="text-xl font-semibold">{selected.name || selected.live_place?.name || 'Unnamed Maps prospect'}</h2><p className="mt-1 text-sm text-muted">{selected.place_id ? `Google Place ID: ${selected.place_id} · ` : ''}Assigned to {selected.assigned_to || 'unassigned'}</p>
-          {selected.live_place && <div className="mt-4 grid gap-2 text-sm sm:grid-cols-2">
-            <p>Business name: {selected.name || selected.live_place.name || 'Unknown'} <span className="text-xs text-muted">{selected.name ? 'CRM' : 'Google Maps live'}</span></p>
-            <p>Phone: {selected.phone || selected.live_place.phone || 'Unknown'} <span className="text-xs text-muted">{selected.phone ? 'CRM' : 'Google Maps live'}</span></p>
-            <p>Website: {(selected.website || selected.live_place.website) ? <a className="text-accent underline" href={selected.website || selected.live_place.website} target="_blank" rel="noopener noreferrer">Open website</a> : selected.live_place.website_availability === 'no_website_reported' ? 'No website reported by Google' : 'Unknown'}</p>
-            <p>Category: {selected.category || selected.live_place.category || 'Unknown'}</p>
-            <p>Rating: {selected.rating ?? selected.live_place.rating ?? 'Unknown'} <span className="text-xs text-muted">{selected.rating != null ? 'CRM independent source' : 'Google Maps live'}</span></p>
-            <p>Reviews count: {selected.reviews_count ?? selected.live_place.review_count ?? 'Unknown'}</p>
-            <p>Business status: {selected.operating_status || selected.live_place.business_status || 'UNKNOWN'}</p>
-            <p>City / state / country: {[selected.city || selected.live_place.city, selected.state || selected.live_place.state, selected.country || selected.live_place.country].filter(Boolean).join(', ') || 'Unknown'}</p>
-            <p className="sm:col-span-2">Address: {selected.address || selected.live_place.address || 'Unknown'}</p>
-            <p className="sm:col-span-2 text-xs text-muted">Google Maps details are fetched for this view only and are excluded from CSV/Excel and message personalization. Independent CRM values are used when available.</p>
-          </div>}
+        <div className="panel p-5"><h2 className="break-words text-xl font-semibold">{selected.name || selected.live_place?.name || 'Unnamed Maps prospect'}</h2><p className="mt-1 break-all text-sm text-muted">{selected.place_id ? `Google Place ID: ${selected.place_id} · ` : ''}Assigned to {selected.assigned_to || 'unassigned'}</p>
+          <BusinessDetails details={selected.resolved_details} />
           {selected.place_id && !selected.name && selected.live_place?.name && <p className="mt-3 text-sm text-muted">To personalize outbound messages with this name, add it from an independent source to the CRM profile and record that source.</p>}
           {selected.live_error && <p className="mt-3 text-sm text-muted">Live listing details could not be loaded: {selected.live_error}</p>}
-          {canSalesWrite && <form className="mt-5 grid gap-4 sm:grid-cols-2" onSubmit={updateCompany}>
+          {canSalesWrite && <details className="mt-5 rounded-xl border border-line p-4"><summary className="cursor-pointer font-medium">Edit independently sourced CRM details</summary><form className="mt-4 grid gap-4 sm:grid-cols-2" onSubmit={updateCompany}>
             {['name', 'website', 'industry', 'email', 'phone', 'address', 'city', 'state', 'country', 'tags', 'notes'].map((key) => <Field key={key} label={key.replace('_', ' ')} value={companyForm[key]} onChange={(v) => setCompanyForm({ ...companyForm, [key]: v })} required={key === 'name' && !selected.place_id} />)}
             <IndependentDetailsFields form={companyForm} setForm={setCompanyForm} />
             <Field label="Independent source and permission basis for contact details" value={companyForm.contact_data_source} onChange={(v) => setCompanyForm({ ...companyForm, contact_data_source: v })} required={!!(companyForm.email || companyForm.phone)} maxLength={500} />
             <Field label="Source of business profile details (not Google Maps)" value={companyForm.profile_data_source} onChange={(v) => setCompanyForm({ ...companyForm, profile_data_source: v })} required={!!(companyForm.category || companyForm.website_status)} maxLength={500} />
-            <p className="text-xs text-muted sm:col-span-2">Enter only details you obtained independently and may keep. An entered company email or phone creates a linked business contact; Maps details above are display-only.</p>
+            <p className="text-xs text-muted sm:col-span-2">Only enter details obtained independently with permission to retain them. The field cards above already show live Google values; they are read-only and are not copied here. Adding an independently sourced email or phone creates a linked business contact.</p>
             <button className="btn btn-primary sm:col-span-2">Save profile</button>
-          </form>}
+          </form></details>}
         </div>
         {canSalesWrite && <button className="btn" onClick={() => { store.set('rds_new_contact_company', String(selected.id)); location.hash = 'contacts'; }}>Add a person or contact detail</button>}
-        {canSalesWrite && <QuickOutreach key={`company-${selected.id}`} company={selected} contact={selected.contacts.find((contact) => contact.contact_type === 'business') || (selected.contacts.length === 1 ? selected.contacts[0] : null)} livePlace={selected.live_place} notify={notify} canWrite={canSalesWrite} />}
+        {canSalesWrite && <QuickOutreach key={`company-${selected.id}-${selected.updated_at}`} company={selected} contact={selected.contacts.find((contact) => contact.contact_type === 'business') || (selected.contacts.length === 1 ? selected.contacts[0] : null)} livePlace={selected.live_place} notify={notify} canWrite={canSalesWrite} />}
         <div className="grid gap-5 lg:grid-cols-2">
           <div className="panel p-5"><h3 className="font-semibold">Contacts ({selected.contacts.length})</h3>{selected.contacts.map((c) => <button className="mt-3 block text-left text-sm text-accent hover:underline" key={c.id} onClick={() => { location.hash = `contacts/${c.id}`; }}>{c.contact_type === 'business' ? 'Business contact' : `${c.first_name} ${c.last_name}`} <span className="text-muted">{c.email || c.phone}</span></button>)}</div>
           <div className="panel p-5"><h3 className="font-semibold">Deals ({selected.deals.length})</h3>{selected.deals.map((d) => <p className="mt-3 text-sm" key={d.id}>{d.title} · {money(d.value, d.currency)}</p>)}</div>

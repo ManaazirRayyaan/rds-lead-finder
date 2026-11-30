@@ -16,6 +16,7 @@ import pytest
 from openpyxl import load_workbook
 from pwdlib import PasswordHash
 from sqlalchemy import create_engine, delete, func, select
+from sqlalchemy.orm import Session
 from sqlalchemy.exc import OperationalError
 
 tmp = tempfile.mkdtemp()
@@ -34,6 +35,7 @@ from alembic.config import Config  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app.export import COLUMNS, to_csv, to_xlsx  # noqa: E402
+from app.business_details import EnrichmentResult, apply_authorized_enrichment, resolve_business_details  # noqa: E402
 from app.db import SessionLocal, get_db  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models import AccountProfile, Activity, AutomationSettings, BusinessSettings, Company, Contact, CRMTask, CRMUser, Deal, DiscoveredProspect, DiscoveryCampaign, DiscoveryRun, EmailMessage, GmailConnection, Lead, WhatsAppIntegration, WhatsAppMessage, WhatsAppWebhookEvent  # noqa: E402
@@ -54,6 +56,10 @@ PLACES = {
     "B2": {"id": "B2", "displayName": {"text": "Care Clinic"}, "formattedAddress": "Sector 2, Bengaluru", "businessStatus": "OPERATIONAL"},
     "C3": {"id": "C3", "displayName": {"text": "Bright Teeth"}, "formattedAddress": "Sector 7, Bengaluru",
            "nationalPhoneNumber": "099 000 1111", "businessStatus": "OPERATIONAL"},
+    "SWAMI": {"id": "SWAMI", "displayName": {"text": "SWAMI DENTAL CLINIC"},
+              "nationalPhoneNumber": "086682 28045", "rating": 4.9, "userRatingCount": 811,
+              "businessStatus": "OPERATIONAL", "formattedAddress": "Wanjari Hospital Building, 181, Umred Rd, Nagpur, Maharashtra 440024, India",
+              "addressComponents": [{"longText": "Nagpur", "types": ["locality"]}, {"longText": "Maharashtra", "types": ["administrative_area_level_1"]}, {"longText": "India", "types": ["country"]}]},
 }
 FILTER_PLACES = [
     {"id": "F1", "displayName": {"text": "No-site high reviews"}, "businessStatus": "OPERATIONAL", "rating": 4.5, "userRatingCount": 75},
@@ -251,11 +257,14 @@ def test_filtered_prospect_can_be_saved_and_linked_to_crm(logged_in):
     assert ids == ["F1"]
     assert result["results"][0]["company_id"] is None
     saved = logged_in.post("/api/leads", json={"place_ids": ids}).json()
-    assert saved["added"] == 1 and saved["skipped"] == 0 and saved["records"][0]["company_id"]
-    assert _filtered(logged_in, website_availability="no_website", min_reviews=50, max_reviews=100, min_rating=4.0)["results"][0]["company_id"] == saved["records"][0]["company_id"]
+    assert saved["added"] == 1 and saved["skipped"] == 0 and saved["records"][0]["company_id"] is None
+    assert logged_in.get("/api/crm/places/status?place_id=F1").json() == {"isSavedToCRM": False, "crmCompanyId": None}
+    assert _filtered(logged_in, website_availability="no_website", min_reviews=50, max_reviews=100, min_rating=4.0)["results"][0]["company_id"] is None
     linked = logged_in.post("/api/crm/companies/from-place", json={"place_id": ids[0]})
     assert linked.status_code == 201 and linked.json()["place_id"] == "F1"
     assert linked.json()["name"] == ""  # Google content was not copied to permanent CRM storage.
+    assert logged_in.get("/api/crm/places/status?place_id=F1").json() == {"isSavedToCRM": True, "crmCompanyId": linked.json()["id"]}
+    assert _filtered(logged_in, website_availability="no_website", min_reviews=50, max_reviews=100, min_rating=4.0)["results"][0]["company_id"] == linked.json()["id"]
 
 
 def test_database_errors_are_reported_as_service_unavailable(logged_in):
@@ -281,7 +290,7 @@ def test_save_dedupe_notes_list_export_delete(logged_in):
     second_save = client.post("/api/leads", json={"place_ids": ["A1", "C3"]}).json()
     assert (first_save["added"], first_save["skipped"]) == (2, 0)
     assert (second_save["added"], second_save["skipped"]) == (1, 1)
-    assert len(first_save["records"]) == 2 and first_save["records"][0]["company_id"] == second_save["records"][0]["company_id"]
+    assert len(first_save["records"]) == 2 and first_save["records"][0]["company_id"] is None and second_save["records"][0]["company_id"] is None
     listing = client.get("/api/leads").json()
     assert listing["total"] == 3
     first = listing["items"][0]
@@ -361,7 +370,7 @@ def _export_csv(client, **payload):
 def test_saved_export_joins_independent_company_and_multiple_contacts(logged_in):
     client = logged_in
     linked = client.post("/api/leads", json={"place_ids": ["A1"]}).json()["records"][0]
-    company_id = linked["company_id"]
+    company_id = client.post("/api/crm/companies/from-place", json={"place_id": "A1"}).json()["id"]
     company_name = 'Al Noor, "Dental"\nStudio'
     changed = client.patch(f"/api/crm/companies/{company_id}", json={
         "name": company_name, "industry": "Healthcare", "website": "https://independent.example",
@@ -440,14 +449,20 @@ def test_export_filters_selected_records_and_pagination_without_google_hydration
 
 
 def test_explicit_google_sourced_crm_fields_are_withheld(logged_in):
-    linked = logged_in.post("/api/leads", json={"place_ids": ["A1"]}).json()["records"][0]
-    company_id = linked["company_id"]
+    logged_in.post("/api/leads", json={"place_ids": ["A1"]})
+    company_id = logged_in.post("/api/crm/companies/from-place", json={"place_id": "A1"}).json()["id"]
     changed = logged_in.patch(f"/api/crm/companies/{company_id}", json={
         "name": "Copied listing name", "website": "https://copied.example", "city": "Copied city",
         "profile_data_source": "Google Places API", "email": "copied@example.com",
         "contact_data_source": "Google Maps",
     })
-    assert changed.status_code == 200
+    assert changed.status_code == 422
+    # Simulate data copied before source validation existed; it still must not export.
+    with SessionLocal() as db:
+        row = db.get(Company, company_id)
+        row.name, row.website, row.city, row.profile_data_source = "Copied listing name", "https://copied.example", "Copied city", "Google Places API"
+        row.email, row.contact_data_source = "copied@example.com", "Google Maps"
+        db.commit()
     logged_in.post("/api/crm/contacts", json={"company_id": company_id, "first_name": "Copied person",
                                                    "email": "copied-person@example.com", "data_source": "Google Maps"})
     rows, _ = _export_csv(logged_in, scope="saved")
@@ -492,15 +507,19 @@ def test_crm_place_link_dedupes_without_storing_google_content(logged_in):
         assert row.website == "" and row.phone == "" and row.address == ""
 
 
-def test_saved_places_create_linked_companies_without_copying_google_contact_data(logged_in):
+def test_bookmarks_remain_distinct_from_crm_and_conversion_reuses_company(logged_in):
     first = logged_in.post("/api/leads", json={"place_ids": ["A1", "B2"]}).json()
     assert first["added"] == 2
-    assert all(record["company_id"] and record["contact_id"] is None for record in first["records"])
+    assert all(record["company_id"] is None and record["contact_id"] is None for record in first["records"])
     repeated = logged_in.post("/api/leads", json={"place_ids": ["A1", "B2"]}).json()
     assert repeated["added"] == 0 and repeated["skipped"] == 2
     assert repeated["records"] == first["records"]
+    assert logged_in.get("/api/crm/companies").json() == []
+    assert all(item["company_id"] is None for item in logged_in.get("/api/leads").json()["items"])
+    linked = logged_in.post("/api/crm/companies/from-place", json={"place_id": "A1"}).json()
+    assert logged_in.post("/api/crm/companies/from-place", json={"place_id": "A1"}).json()["id"] == linked["id"]
     overview = logged_in.get("/api/crm/prospects").json()
-    assert overview["total"] == 2
+    assert overview["total"] == 1
     dental = next(row for row in overview["items"] if row["place_id"] == "A1")
     assert dental["live_place"]["name"] == "Smile Dental"
     assert dental["live_place"]["phone"] == "080 1234 5678"
@@ -514,7 +533,8 @@ def test_saved_places_create_linked_companies_without_copying_google_contact_dat
     with SessionLocal() as db:
         assert db.scalar(select(func.count(Contact.id))) == 0
         assert all(not row.name and not row.phone and not row.website and not row.address for row in db.scalars(select(Company)))
-        assert all(row.company_id and row.contact_id is None for row in db.scalars(select(Lead)))
+        assert db.scalar(select(func.count(Company.id))) == 1
+        assert next(row for row in db.scalars(select(Lead)) if row.place_id == "B2").company_id is None
 
 
 def test_independent_company_details_create_one_business_contact_and_preserve_manual_edits(logged_in):
@@ -549,20 +569,21 @@ def test_phone_or_email_alone_creates_business_contact(logged_in, field, value):
 
 
 def test_personalized_email_and_whatsapp_previews_use_names_and_fallbacks(logged_in):
-    linked = logged_in.post("/api/leads", json={"place_ids": ["A1"]}).json()["records"][0]
+    linked = logged_in.post("/api/crm/companies/from-place", json={"place_id": "A1"}).json()
+    company_id = linked["id"]
     templates = logged_in.get("/api/crm/templates").json()
     email = next(row for row in templates if row["name"] == "Website Development Introduction")
     whatsapp = next(row for row in templates if row["name"] == "WhatsApp Business Introduction")
-    fallback = logged_in.post("/api/crm/templates/preview", json={"company_id": linked["company_id"], "template_id": email["id"]})
+    fallback = logged_in.post("/api/crm/templates/preview", json={"company_id": company_id, "template_id": email["id"]})
     assert fallback.status_code == 200
     assert "Smile Dental" not in fallback.json()["subject"]
     assert "Hello," in fallback.json()["body"]
     assert "{{" not in fallback.json()["body"]
-    logged_in.patch(f"/api/crm/companies/{linked['company_id']}", json={"name": "Royal Cafe"})
-    personalized = logged_in.post("/api/crm/templates/preview", json={"company_id": linked["company_id"], "template_id": email["id"]}).json()
+    logged_in.patch(f"/api/crm/companies/{company_id}", json={"name": "Royal Cafe", "profile_data_source": "Business owner provided name"})
+    personalized = logged_in.post("/api/crm/templates/preview", json={"company_id": company_id, "template_id": email["id"]}).json()
     assert "Royal Cafe" in personalized["subject"] and "Hello Royal Cafe Team," in personalized["body"]
-    assert logged_in.post("/api/crm/contacts", json={"company_id": linked["company_id"], "first_name": "Ahmed", "whatsapp": "+971555000001", "whatsapp_consent": True}).status_code == 422
-    contact = logged_in.post("/api/crm/contacts", json={"company_id": linked["company_id"], "first_name": "Ahmed", "email": "ahmed@independent.example", "whatsapp": "+971555000001", "consent": True, "whatsapp_consent": True, "whatsapp_consent_note": "Ahmed opted in on our website form"}).json()
+    assert logged_in.post("/api/crm/contacts", json={"company_id": company_id, "first_name": "Ahmed", "whatsapp": "+971555000001", "whatsapp_consent": True}).status_code == 422
+    contact = logged_in.post("/api/crm/contacts", json={"company_id": company_id, "first_name": "Ahmed", "email": "ahmed@independent.example", "whatsapp": "+971555000001", "consent": True, "whatsapp_consent": True, "whatsapp_consent_note": "Ahmed opted in on our website form"}).json()
     assert contact["whatsapp_consent"] is True and contact["whatsapp_consent_note"]
     with SessionLocal() as db:
         assert db.scalar(select(Lead.contact_id).where(Lead.place_id == "A1")) == contact["id"]
@@ -596,6 +617,83 @@ def test_salon_templates_use_independent_crm_name_and_metrics_need_source(logged
     rows, _ = _export_csv(logged_in, scope="companies_selected", company_ids=[company_id])
     assert rows[0]["Rating (independent source)"] == "4.5"
     assert rows[0]["Reviews Count (independent source)"] == "12"
+
+
+def test_swami_live_fields_are_read_only_until_independent_name_is_recorded(logged_in):
+    logged_in.post("/api/leads", json={"place_ids": ["SWAMI"]})
+    assert logged_in.get("/api/crm/places/status?place_id=SWAMI").json()["isSavedToCRM"] is False
+    linked = logged_in.post("/api/crm/companies/from-place", json={"place_id": "SWAMI"}).json()
+    detail = logged_in.get(f"/api/crm/companies/{linked['id']}").json()
+    values = detail["resolved_details"]
+    assert values["name"]["value"] == "SWAMI DENTAL CLINIC" and values["name"]["read_only"]
+    assert values["phone"]["value"] == "086682 28045" and values["phone"]["source"] == "Google Maps live"
+    assert values["website_status"]["value"] == "no_website_reported"
+    assert values["rating"]["value"] == 4.9 and values["reviews_count"]["value"] == 811
+    assert [values[k]["value"] for k in ("city", "state", "country")] == ["Nagpur", "Maharashtra", "India"]
+    assert detail["outreach_name"] == "" and detail["name"] == "" and detail["contacts"] == []
+    template = next(row for row in logged_in.get("/api/crm/templates").json() if row["name"] == "Website Development Introduction")
+    generic = logged_in.post("/api/crm/templates/preview", json={"company_id": linked["id"], "template_id": template["id"]}).json()
+    assert "SWAMI" not in generic["subject"] and "Hello," in generic["body"]
+    assert logged_in.patch(f"/api/crm/companies/{linked['id']}", json={"name": "SWAMI DENTAL CLINIC"}).status_code == 422
+    verified = logged_in.patch(f"/api/crm/companies/{linked['id']}", json={"name": "SWAMI DENTAL CLINIC", "profile_data_source": "Name confirmed by the business owner"})
+    assert verified.status_code == 200
+    refreshed = logged_in.get(f"/api/crm/companies/{linked['id']}").json()
+    assert refreshed["outreach_name"] == "SWAMI DENTAL CLINIC"
+    assert refreshed["resolved_details"]["name"]["read_only"] is False
+    personalized = logged_in.post("/api/crm/templates/preview", json={"company_id": linked["id"], "template_id": template["id"]}).json()
+    assert "SWAMI DENTAL CLINIC" in personalized["subject"]
+    assert "Hello SWAMI DENTAL CLINIC Team," in personalized["body"]
+    assert "{{" not in personalized["body"]
+
+
+def test_independent_enrichment_fills_only_missing_fields():
+    company = Company(name="Verified name", source="manual", phone="", city="")
+    with pytest.raises(ValueError):
+        apply_authorized_enrichment(company, EnrichmentResult(profile_source="Google Maps", profile={"city": "Nagpur"}, storage_permitted=True))
+    changed = apply_authorized_enrichment(company, EnrichmentResult(
+        profile_source="Customer onboarding form", profile={"name": "Overwrite attempt", "city": "Nagpur"},
+        contact_source="Business supplied contact number", contact={"phone": "+91 86682 28045"},
+        storage_permitted=True,
+    ))
+    assert changed == {"city", "phone"}
+    assert company.name == "Verified name" and company.city == "Nagpur"
+    assert company.profile_data_source == "Customer onboarding form"
+    assert company.contact_data_source == "Business supplied contact number"
+    assert resolve_business_details(company, {"name": "Google listing"})["name"]["value"] == "Verified name"
+
+
+def test_configured_independent_enrichment_autofills_on_conversion_without_duplicates(logged_in):
+    class CustomerDataProvider:
+        calls = 0
+
+        def lookup(self, company):
+            self.calls += 1
+            assert company.place_id == "SWAMI"
+            return EnrichmentResult(
+                profile_source="Customer onboarding form",
+                profile={"name": "SWAMI DENTAL CLINIC", "city": "Nagpur"},
+                contact_source="Business supplied contact details with permission",
+                contact={"phone": "+91 86682 28045", "email": "office@swami.example"},
+                storage_permitted=True,
+            )
+
+    provider = CustomerDataProvider()
+    app.state.business_enrichment_provider = provider
+    try:
+        first = logged_in.post("/api/crm/companies/from-place", json={"place_id": "SWAMI"})
+        assert first.status_code == 201
+        second = logged_in.post("/api/crm/companies/from-place", json={"place_id": "SWAMI"})
+        assert second.status_code == 201 and first.json()["id"] == second.json()["id"]
+        assert provider.calls == 2
+        details = logged_in.get(f"/api/crm/companies/{first.json()['id']}").json()
+        assert details["name"] == "SWAMI DENTAL CLINIC" and details["profile_data_source"] == "Customer onboarding form"
+        assert details["phone"] == "+91 86682 28045"
+        assert len(details["contacts"]) == 1 and details["contacts"][0]["first_name"] == ""
+        email = next(row for row in logged_in.get("/api/crm/templates").json() if row["name"] == "Website Development Introduction")
+        preview = logged_in.post("/api/crm/templates/preview", json={"company_id": first.json()["id"], "template_id": email["id"]})
+        assert preview.status_code == 200 and "SWAMI DENTAL CLINIC" in preview.json()["subject"]
+    finally:
+        del app.state.business_enrichment_provider
 
 
 def test_crm_company_contact_deal_task_and_dashboard(logged_in):
@@ -749,11 +847,34 @@ def test_upgrade_existing_0003_schema_with_saved_leads(tmp_path, monkeypatch):
         conn.exec_driver_sql("INSERT INTO leads (place_id, notes, created_at, updated_at) VALUES (?, ?, ?, ?)", ("old-place", "preserve note", now, now))
     command.upgrade(cfg, "head")
     with engine.connect() as conn:
-        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0010"
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0011"
         assert conn.exec_driver_sql("SELECT place_id, notes FROM leads").one() == ("old-place", "preserve note")
         assert conn.exec_driver_sql("SELECT count(*) FROM leads WHERE company_id IS NOT NULL").scalar_one() == 1
         assert conn.exec_driver_sql("SELECT count(*) FROM crm_companies WHERE place_id = 'old-place'").scalar_one() == 1
         assert conn.exec_driver_sql("SELECT profile_data_source FROM crm_companies WHERE place_id = 'old-place'").scalar_one() == ""
+        assert conn.exec_driver_sql("SELECT crm_saved FROM crm_companies WHERE place_id = 'old-place'").scalar_one() == 0
+
+
+def test_0011_keeps_edited_legacy_company_and_reclassifies_only_empty_shell(tmp_path, monkeypatch):
+    settings = get_settings()
+    url = f"sqlite:///{tmp_path / 'legacy-shells.db'}"
+    monkeypatch.setattr(settings, "database_url", url)
+    cfg = Config("alembic.ini")
+    command.upgrade(cfg, "0010")
+    engine = create_engine(url)
+    with Session(engine) as db:
+        empty = Company(place_id="empty-shell", source="Google Maps Place ID", assigned_to="admin")
+        edited = Company(place_id="edited-company", source="Google Maps Place ID", assigned_to="admin", name="Verified by user", notes="Keep this")
+        db.add_all([empty, edited])
+        db.commit()
+        empty_id, edited_id = empty.id, edited.id
+    with engine.begin() as conn:
+        conn.exec_driver_sql("ALTER TABLE crm_companies DROP COLUMN crm_saved")
+    command.upgrade(cfg, "head")
+    with engine.connect() as conn:
+        rows = dict(conn.exec_driver_sql("SELECT id, crm_saved FROM crm_companies WHERE id IN (?, ?)", (empty_id, edited_id)).all())
+        assert rows == {empty_id: 0, edited_id: 1}
+        assert conn.exec_driver_sql("SELECT count(*) FROM crm_companies").scalar_one() == 2
 
 
 def test_template_crud_and_finance_permissions(logged_in):

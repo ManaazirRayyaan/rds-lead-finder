@@ -25,7 +25,7 @@ from .auth import (
     set_session_cookie,
 )
 from .config import get_settings
-from .crm import actor, lead_manager_access, link_saved_place, router as crm_router, sales_access
+from .crm import actor, bookmark_place, lead_manager_access, router as crm_router, sales_access
 from .communications import router as communications_router
 from .account import router as account_router
 from .whatsapp import router as whatsapp_router
@@ -106,6 +106,7 @@ def health(db: Session = Depends(get_db)):
         db.execute(text("SELECT client_request_id FROM crm_whatsapp_messages LIMIT 1"))
         db.execute(text("SELECT 1 FROM crm_discovery_campaigns LIMIT 1"))
         db.execute(text("SELECT 1 FROM crm_email_templates LIMIT 1"))
+        db.execute(text("SELECT crm_saved FROM crm_companies LIMIT 1"))
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=503, detail="Database is unavailable or CRM migrations are pending.") from exc
     return {"status": "ok"}
@@ -151,13 +152,14 @@ async def search(body: SearchRequest, user: dict = Depends(actor), client: Place
     if ids:
         def find_companies():
             with SessionLocal() as db:
-                stmt = select(Company.place_id, Company.id).where(Company.place_id.in_(ids))
+                stmt = select(Company.place_id, Company.id).where(Company.place_id.in_(ids), Company.crm_saved.is_(True))
                 if user["role"] == "sales_executive":
                     stmt = stmt.where(Company.assigned_to == user["username"])
                 return dict(db.execute(stmt).all())
         company_ids = await run_in_threadpool(find_companies)
         for row in result["results"]:
             row["company_id"] = company_ids.get(row["place_id"])
+            row["is_saved_to_crm"] = row["company_id"] is not None
     return result
 
 
@@ -179,9 +181,10 @@ def save_leads(body: SaveRequest, user: dict = Depends(actor), db: Session = Dep
             records = []
             added = 0
             for pid in wanted:
-                lead, company, contact, created = link_saved_place(db, pid, user)
+                lead, company, created = bookmark_place(db, pid, user)
                 added += int(created)
-                records.append({"place_id": pid, "lead_id": lead.id, "company_id": company.id, "contact_id": contact.id if contact else None})
+                records.append({"place_id": pid, "lead_id": lead.id, "company_id": company.id if company else None,
+                                "contact_id": lead.contact_id, "is_saved_to_crm": bool(company)})
             db.commit()
             return {"added": added, "skipped": len(wanted) - added, "records": records}
         except IntegrityError:
@@ -211,7 +214,15 @@ async def list_leads(
                                       Company.tags.ilike(needle), Lead.place_id.ilike(needle)))
             total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
             rows = db.scalars(stmt.order_by(Lead.created_at.desc(), Lead.id.desc()).offset(offset).limit(limit)).all()
-            return total, [LeadOut.model_validate(r).model_dump(mode="json") for r in rows]
+            company_ids = {row.company_id for row in rows if row.company_id}
+            crm_ids = set(db.scalars(select(Company.id).where(Company.id.in_(company_ids), Company.crm_saved.is_(True)))) if company_ids else set()
+            items = []
+            for row in rows:
+                item = LeadOut.model_validate(row).model_dump(mode="json")
+                item["company_id"] = row.company_id if row.company_id in crm_ids else None
+                item["is_saved_to_crm"] = item["company_id"] is not None
+                items.append(item)
+            return total, items
 
     total, rows = await run_in_threadpool(load)
 

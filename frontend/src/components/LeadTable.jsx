@@ -35,7 +35,7 @@ function NotesInput({ row, onNotes }) {
 
   return (
     <input
-      className="field h-9"
+      className="field h-9 min-w-0 w-full"
       value={value}
       placeholder="Add a note"
       aria-label={`Notes for ${row.name || row.key}`}
@@ -53,6 +53,7 @@ export default function LeadTable({ rows, selected, setSelected, savedIds, loadi
   const [site, setSite] = useState('all');
   const [sort, setSort] = useState('none');
   const [savingCRM, setSavingCRM] = useState(new Set());
+  const savingRef = useRef(new Set());
   const allRef = useRef(null);
 
   const live = rows.filter((r) => !r.stale && !r.error);
@@ -86,11 +87,12 @@ export default function LeadTable({ rows, selected, setSelected, savedIds, loadi
     return n;
   });
   const handleCRM = async (row) => {
-    if (savingCRM.has(row.key)) return;
+    if (savingRef.current.has(row.key)) return;
+    savingRef.current.add(row.key);
     setSavingCRM((current) => new Set([...current, row.key]));
     try { await onAddToCRM(row); }
     catch { /* Parent displays the error notification. */ }
-    finally { setSavingCRM((current) => { const next = new Set(current); next.delete(row.key); return next; }); }
+    finally { savingRef.current.delete(row.key); setSavingCRM((current) => { const next = new Set(current); next.delete(row.key); return next; }); }
   };
   const SortIcon = sort === 'asc' ? ArrowDownAZ : sort === 'desc' ? ArrowUpAZ : ArrowUpDown;
   const nextSort = { none: 'asc', asc: 'desc', desc: 'none' }[sort];
@@ -138,7 +140,7 @@ export default function LeadTable({ rows, selected, setSelected, savedIds, loadi
               </div>
               <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 text-sm">
                 <div className="min-w-0"><dt className="text-muted">Phone</dt><dd className="break-words">{r.phone ? <a className="text-accent underline" href={`tel:${r.phone_tel || r.phone}`}>{r.phone}</a> : '—'}</dd></div>
-                <div className="min-w-0"><dt className="text-muted">Website</dt><dd className="break-words">{r.website_availability === 'has_website' ? <a className="text-accent underline" href={r.website} target="_blank" rel="noopener noreferrer">{host(r.website)}</a> : r.website_availability === 'no_website_reported' ? 'No website reported' : 'Unknown'}</dd></div>
+                <div className="min-w-0"><dt className="text-muted">Website</dt><dd className="break-normal">{r.website_availability === 'has_website' ? <a className="break-all text-accent underline" href={r.website} target="_blank" rel="noopener noreferrer">{host(r.website)}</a> : r.website_availability === 'no_website_reported' ? 'No website reported' : 'Unknown'}</dd></div>
                 <div><dt className="text-muted">Rating</dt><dd>{typeof r.rating === 'number' ? `${r.rating.toFixed(1)} / 5` : '—'}</dd></div>
                 <div><dt className="text-muted">Reviews</dt><dd>{typeof r.review_count === 'number' ? r.review_count.toLocaleString() : '—'}</dd></div>
                 <div className="col-span-2"><dt className="text-muted">Status</dt><dd>{STATUS_LABELS[r.business_status] || 'Unknown'}</dd></div>
@@ -146,14 +148,14 @@ export default function LeadTable({ rows, selected, setSelected, savedIds, loadi
               </dl>
               <div className="mt-4 flex flex-wrap gap-2">
                 <a className="btn" href={r.maps_url} target="_blank" rel="noopener noreferrer">Google Maps <ExternalLink size={15} /></a>
-                {onAddToCRM && <button className="btn btn-primary" disabled={savingCRM.has(r.key)} onClick={() => handleCRM(r)}>{savingCRM.has(r.key) ? 'Saving…' : r.company_id ? 'Open CRM Profile' : 'Save to CRM'}</button>}
+                {onAddToCRM && <button className={`btn min-w-[145px] justify-center ${r.company_id ? '' : 'btn-primary'}`} disabled={savingCRM.has(r.key)} onClick={() => handleCRM(r)}>{savingCRM.has(r.key) ? 'Saving…' : r.company_id ? 'Open CRM Profile' : '+ Save to CRM'}</button>}
               </div>
               {onNotes && <div className="mt-3"><NotesInput row={r} onNotes={onNotes} /></div>}
             </article>
           ))}
         </div>
         <div className="hidden overflow-x-auto md:block" tabIndex={0} aria-label="Scrollable leads table">
-          <table className="w-full min-w-[1250px] border-collapse text-left text-sm">
+          <table className="w-full min-w-[1500px] border-collapse text-left text-sm">
             <thead>
               <tr className="text-xs text-muted">
                 <th className="w-12 px-4 py-3"><input ref={allRef} type="checkbox" className="h-4 w-4 accent-[rgb(var(--accent))]" aria-label="Select all visible"
@@ -175,7 +177,7 @@ export default function LeadTable({ rows, selected, setSelected, savedIds, loadi
               {visible.map((r) => (
                 <tr key={r.key} className={`border-t border-line transition-colors hover:bg-ink/[0.03] ${selected.has(r.key) ? 'bg-accent/[0.06]' : ''}`}>
                   <td className="px-4 py-3.5"><input type="checkbox" className="h-4 w-4 accent-[rgb(var(--accent))]" aria-label={`Select ${r.name || r.key}`} checked={selected.has(r.key)} onChange={() => toggle(r.key)} /></td>
-                  <td className="max-w-[260px] px-4 py-3.5">
+                  <td className="min-w-[210px] max-w-[260px] break-words px-4 py-3.5">
                     {r.stale ? <span className="text-muted">Listing no longer found on Google</span>
                       : r.error ? <span className="text-muted">Couldn’t load: {r.error}</span>
                       : <span className="font-semibold">{r.name}</span>}
@@ -184,10 +186,10 @@ export default function LeadTable({ rows, selected, setSelected, savedIds, loadi
                   <td className="whitespace-nowrap px-4 py-3.5">
                     {r.phone ? <a className="hover:text-accent hover:underline" href={`tel:${r.phone_tel || r.phone}`}>{r.phone}</a> : <span className="text-muted">—</span>}
                   </td>
-                  <td className="max-w-[200px] px-4 py-3.5">
+                  <td className="min-w-[170px] max-w-[220px] px-4 py-3.5">
                     {r.website_availability === 'has_website' ? <a className="block truncate text-accent hover:underline" href={r.website} target="_blank" rel="noopener noreferrer" title={r.website}>{host(r.website)}</a>
                       : r.stale || r.error ? <span className="text-muted">—</span>
-                      : r.website_availability === 'no_website_reported' ? <span className="rounded-full bg-accent/10 px-2.5 py-1 text-xs font-medium text-accent">No website reported</span>
+                      : r.website_availability === 'no_website_reported' ? <span className="inline-flex min-w-max whitespace-nowrap rounded-full bg-accent/10 px-2.5 py-1 text-xs font-medium text-accent">No website reported</span>
                       : <span className="text-muted">Unknown</span>}
                   </td>
                   <td className="whitespace-nowrap px-4 py-3.5">
@@ -201,16 +203,16 @@ export default function LeadTable({ rows, selected, setSelected, savedIds, loadi
                   <td className="whitespace-nowrap px-4 py-3.5">
                     {typeof r.review_count === 'number' ? r.review_count.toLocaleString() : <span className="text-muted">—</span>}
                   </td>
-                  <td className="whitespace-nowrap px-4 py-3.5 text-muted">{STATUS_LABELS[r.business_status] || 'Unknown'}</td>
+                  <td className="min-w-[150px] whitespace-nowrap px-4 py-3.5 text-muted">{STATUS_LABELS[r.business_status] || 'Unknown'}</td>
                   <td className="max-w-[300px] px-4 py-3.5 text-muted"><span className="line-clamp-2" title={r.address}>{r.address || '—'}</span></td>
                   <td className="whitespace-nowrap px-4 py-3.5">
                     <a className="inline-flex items-center gap-1.5 hover:text-accent hover:underline" href={r.maps_url} target="_blank" rel="noopener noreferrer">
                       Open <ExternalLink size={13} />
                     </a>
                   </td>
-                  {onAddToCRM && <td className="whitespace-nowrap px-4 py-3.5"><button className="btn h-8" disabled={savingCRM.has(r.key)} onClick={() => handleCRM(r)}>{savingCRM.has(r.key) ? 'Saving…' : r.company_id ? 'Open CRM Profile' : 'Save to CRM'}</button></td>}
+                  {onAddToCRM && <td className="min-w-[165px] whitespace-nowrap px-4 py-3.5"><button className="btn h-9 min-w-[145px] justify-center" disabled={savingCRM.has(r.key)} onClick={() => handleCRM(r)}>{savingCRM.has(r.key) ? 'Saving…' : r.company_id ? 'Open CRM Profile' : '+ Save to CRM'}</button></td>}
                   {onNotes && (
-                    <td className="min-w-[200px] px-4 py-2.5">
+                    <td className="min-w-[220px] max-w-[260px] px-4 py-2.5">
                       <NotesInput row={r} onNotes={onNotes} />
                     </td>
                   )}

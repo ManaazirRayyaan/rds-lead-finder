@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .auth import require_user
+from .business_details import authorized_company_name, profile_is_exportable
 from .config import get_settings
 from .crm import _allow, _out, _visible_company, actor
 from .db import get_db
@@ -278,7 +279,7 @@ def render_template(db: Session, user: dict, body: PreviewIn):
     deal = db.get(Deal, body.deal_id) if body.deal_id else None
     if deal and (deal.company_id != (company.id if company else None) or (contact and deal.contact_id not in {None, contact.id})):
         raise HTTPException(422, "Deal does not match this contact.")
-    company_name = company.name if company else ""
+    company_name = authorized_company_name(company)
     person_name = " ".join(filter(None, [contact.first_name.strip(), contact.last_name.strip()])) if contact else ""
     greeting = f"Hello {company_name} Team" if company_name else "Hello"
     sender_profile = db.get(AccountProfile, user["username"])
@@ -288,9 +289,9 @@ def render_template(db: Session, user: dict, body: PreviewIn):
         "contact.last_name": contact.last_name.strip() if contact else "",
         "contact.full_name": person_name or (f"{company_name} Team" if company_name else "there"),
         "company.name": company_name or "your business",
-        "company.website": company.website if company else "",
-        "company.industry": company.industry if company else "",
-        "company.city": company.city if company else "",
+        "company.website": company.website if company and profile_is_exportable(company) else "",
+        "company.industry": company.industry if company and profile_is_exportable(company) else "",
+        "company.city": company.city if company and profile_is_exportable(company) else "",
         "service.name": body.service_name or (deal.service if deal else "") or "digital services", "deal.name": deal.title if deal else "",
         "sender.name": (sender_profile.display_name or sender_profile.first_name or user["username"]) if sender_profile else user["username"],
         "sender.company": sender_business.name if sender_business else "Rayyaan Digital Studio",
