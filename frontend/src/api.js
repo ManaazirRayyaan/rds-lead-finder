@@ -42,6 +42,14 @@ export async function uploadImage(path, file) {
   return res.json();
 }
 
+export async function uploadDataset(file, fields) {
+  const query = new URLSearchParams({ ...fields, filename: file.name });
+  const path = `/api/bulk/datasets?${query}`;
+  const res = await send(path, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
+  if (!res.ok) await fail(res, path);
+  return res.json();
+}
+
 export async function downloadExport(payload) {
   const path = '/api/export';
   const res = await send(path, { method: 'POST', credentials: 'include', headers: headers(), body: JSON.stringify(payload) });

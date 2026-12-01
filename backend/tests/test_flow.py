@@ -38,11 +38,12 @@ from app.export import COLUMNS, to_csv, to_xlsx  # noqa: E402
 from app.business_details import EnrichmentResult, apply_authorized_enrichment, resolve_business_details  # noqa: E402
 from app.db import SessionLocal, get_db  # noqa: E402
 from app.main import app  # noqa: E402
-from app.models import AccountProfile, Activity, AutomationSettings, BusinessSettings, Company, Contact, CRMTask, CRMUser, Deal, DiscoveredProspect, DiscoveryCampaign, DiscoveryRun, EmailMessage, GmailConnection, Lead, WhatsAppIntegration, WhatsAppMessage, WhatsAppWebhookEvent  # noqa: E402
+from app.models import AccountProfile, Activity, AutomationSettings, BusinessSettings, BulkCampaign, BulkCandidate, Company, Contact, CRMTask, CRMUser, Deal, DiscoveredProspect, DiscoveryCampaign, DiscoveryRun, EmailMessage, GmailConnection, ImportDataset, ImportedBusiness, Lead, WhatsAppIntegration, WhatsAppMessage, WhatsAppWebhookEvent  # noqa: E402
 from app.places import CENTER_MASK, DETAILS_MASK, SEARCH_MASK, PlacesClient, maps_link, normalize  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app import communications  # noqa: E402
 from app import whatsapp  # noqa: E402
+from app import bulk  # noqa: E402
 from cryptography.fernet import Fernet  # noqa: E402
 import hashlib  # noqa: E402
 import hmac  # noqa: E402
@@ -122,7 +123,7 @@ def clean_state(client):
     urls.clear()
     client.cookies.clear()
     with SessionLocal() as db:
-        for model in (WhatsAppWebhookEvent, WhatsAppMessage, DiscoveredProspect, DiscoveryRun, DiscoveryCampaign, AutomationSettings, EmailMessage, GmailConnection, WhatsAppIntegration, Activity, CRMTask, Deal, Contact, Company, CRMUser, AccountProfile, BusinessSettings):
+        for model in (WhatsAppWebhookEvent, WhatsAppMessage, BulkCandidate, BulkCampaign, ImportedBusiness, DiscoveredProspect, DiscoveryRun, DiscoveryCampaign, AutomationSettings, EmailMessage, GmailConnection, WhatsAppIntegration, Activity, CRMTask, Deal, Contact, Company, ImportDataset, CRMUser, AccountProfile, BusinessSettings):
             db.execute(delete(model))
         db.execute(delete(Lead))
         db.commit()
@@ -873,7 +874,7 @@ def test_upgrade_existing_0003_schema_with_saved_leads(tmp_path, monkeypatch):
         conn.exec_driver_sql("INSERT INTO leads (place_id, notes, created_at, updated_at) VALUES (?, ?, ?, ?)", ("old-place", "preserve note", now, now))
     command.upgrade(cfg, "head")
     with engine.connect() as conn:
-        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0011"
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0012"
         assert conn.exec_driver_sql("SELECT place_id, notes FROM leads").one() == ("old-place", "preserve note")
         assert conn.exec_driver_sql("SELECT count(*) FROM leads WHERE company_id IS NOT NULL").scalar_one() == 1
         assert conn.exec_driver_sql("SELECT count(*) FROM crm_companies WHERE place_id = 'old-place'").scalar_one() == 1
@@ -937,6 +938,7 @@ def test_profile_password_business_and_private_image(logged_in):
     changed = client.post("/api/crm/settings/password", json={"current_password": TEST_PASSWORD, "new_password": "NewStrongPassword123", "confirm_password": "NewStrongPassword123"})
     assert changed.status_code == 200
     assert client.get("/api/crm/settings/profile").status_code == 200
+    client.cookies.clear()
     client.cookies.set("rds_session", old_cookie)
     assert client.get("/api/crm/settings/profile").status_code == 401
     assert client.post("/api/auth/login", json={"username": "admin", "password": TEST_PASSWORD}).status_code == 401
@@ -1029,3 +1031,172 @@ def test_approved_whatsapp_send_is_idempotent_and_status_is_webhook_verified(log
     assert client.post("/api/crm/whatsapp/webhook", content=raw, headers={"x-hub-signature-256": signature}).status_code == 200
     history = client.get(f"/api/crm/whatsapp/messages?contact_id={contact['id']}").json()
     assert history[0]["status"] == "delivered"
+
+
+def test_authorized_import_bulk_discovery_and_real_csv_xlsx_values(logged_in, monkeypatch):
+    client = logged_in
+    queued = []
+
+    async def enqueue(campaign_id):
+        queued.append(campaign_id)
+
+    monkeypatch.setattr(bulk, "_enqueue", enqueue)
+    headers = ["Business Name", "Contact Number", "Email", "Website URL", "Website Status",
+               "Business Category", "City", "State", "Country", "Full Address", "Rating",
+               "Reviews Count", "Business Status", "Google Place ID"]
+    values = ["Example Dental Clinic", "+91 9876543210", "hello@example.com", "https://example.com",
+              "Listed", "Dental clinic", "Nagpur", "Maharashtra", "India", "12 Main Road, Nagpur",
+              "4.8", "250", "Operational", "OWN-1"]
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(headers)
+    writer.writerow(values)
+    writer.writerow(["Second Clinic", "0990001111", "", "", "Not Listed", "Dental clinic", "Pune",
+                     "Maharashtra", "India", "22 Side Road, Pune", "", "", "Operational", "OWN-2"])
+    writer.writerow(values)  # same strong identity: skipped, not exported twice
+    params = {"name": "Owned dental list", "source": "RDS customer research", "filename": "dental.csv",
+              "rights_statement": "I independently own these records and may store and export them.",
+              "storage_permitted": "true", "export_permitted": "true"}
+    assert client.post("/api/bulk/datasets", params={**params, "source": "Google Maps"},
+                       content=output.getvalue().encode()).status_code == 422
+    imported = client.post("/api/bulk/datasets", params=params, content=output.getvalue().encode())
+    assert imported.status_code == 201, imported.text
+    dataset = imported.json()
+    assert dataset["records_count"] == 2 and dataset["duplicates_skipped"] == 1
+    filters = {"country": "India", "state": "Maharashtra", "categories": ["Dental clinic"]}
+    body = {"name": "Maharashtra dental", "dataset_id": dataset["id"], "target_count": 500,
+            "max_api_budget": 0, "filters": filters, "approve_estimate": True}
+    estimate = client.post("/api/bulk/campaigns/estimate", json=body).json()
+    assert estimate["matching_records"] == 2 and estimate["estimated_api_cost"] == 0
+    started = client.post("/api/bulk/campaigns", json=body)
+    assert started.status_code == 201, started.text
+    campaign_id = started.json()["id"]
+    assert queued == [campaign_id]
+    assert bulk.process_batch(campaign_id) is False
+    assert client.get(f"/api/bulk/campaigns/{campaign_id}").json()["status"] == "completed"
+    listed = client.get(f"/api/bulk/campaigns/{campaign_id}/results?limit=1").json()
+    assert listed["total"] == 2 and len(listed["items"]) == 1
+    assert client.get(f"/api/bulk/campaigns/{campaign_id}/results?limit=1&offset=1").json()["total"] == 2
+    payload = {"scope": "bulk_filtered", "campaign_id": campaign_id, "format": "csv"}
+    preview = client.post("/api/export/preview", json=payload).json()
+    assert preview["total"] == 2 and preview["with_exportable_contact"] == 2
+    csv_response = client.post("/api/export", json=payload)
+    assert csv_response.status_code == 200
+    records = list(csv.DictReader(io.StringIO(csv_response.content.decode("utf-8-sig"))))
+    assert len(records) == 2
+    first = next(row for row in records if row["Business Name"] == "Example Dental Clinic")
+    assert first["Contact Number"] == "'+91 9876543210"  # CSV formula-safe; XLSX keeps the exact text.
+    assert first["City"] == "Nagpur" and first["State / Region"] == "Maharashtra"
+    assert first["Website URL"] == "https://example.com" and first["Website Status"] == "Website Listed"
+    assert first["Rating"] == "4.8" and first["Reviews Count"] == "250"
+    assert first["Business Status"] == "operational" and first["Data Source"] == "RDS customer research"
+    xlsx_response = client.post("/api/export", json={**payload, "format": "xlsx"})
+    assert xlsx_response.status_code == 200
+    sheet = load_workbook(io.BytesIO(xlsx_response.content)).active
+    assert sheet.max_row == 3 and sheet.freeze_panes == "E2" and sheet.auto_filter.ref
+    columns = {cell.value: cell.column for cell in sheet[1]}
+    excel_first = next(row for row in list(sheet.iter_rows(min_row=2)) if row[columns["Business Name"] - 1].value == "Example Dental Clinic")
+    assert excel_first[columns["Contact Number"] - 1].value == "+91 9876543210"
+    assert excel_first[columns["Rating"] - 1].value == 4.8
+    assert excel_first[columns["Reviews Count"] - 1].value == 250
+    saved = client.post(f"/api/bulk/campaigns/{campaign_id}/save", json={"ids": [listed["items"][0]["id"]]})
+    assert saved.status_code == 200 and saved.json()["created"] == 1
+    assert client.get(f"/api/bulk/campaigns/{campaign_id}/results").json()["items"][0]["crm_status"] == "Saved"
+    assert client.post("/api/export", json={"scope": "selected", "place_ids": ["OWN-1"], "format": "csv"}).status_code == 200
+
+
+def test_bulk_import_filters_checkpoint_pause_resume_and_queue_failure(logged_in, monkeypatch):
+    client = logged_in
+    rows = [
+        ["Business Name", "Country", "State", "City", "Business Category", "Website Status", "Rating", "Reviews Count", "Business Status"],
+        ["A Clinic", "India", "Maharashtra", "Nagpur", "Dental", "Listed", "4.8", "250", "Operational"],
+        ["B Clinic", "India", "Maharashtra", "Pune", "Dental", "Not Listed", "4.0", "10", "Temporarily Closed"],
+        ["C Clinic", "India", "Maharashtra", "Pune", "Dental", "Unknown", "3.0", "5", "Permanently Closed"],
+    ]
+    out = io.StringIO()
+    csv.writer(out).writerows(rows)
+    params = {"name": "Filter fixture", "source": "RDS verified fieldwork", "filename": "fixture.csv",
+              "rights_statement": "RDS owns and can store and export this independent data.",
+              "storage_permitted": "true", "export_permitted": "true"}
+    dataset = client.post("/api/bulk/datasets", params=params, content=out.getvalue().encode()).json()
+    base = {"name": "Filter job", "dataset_id": dataset["id"], "target_count": 100,
+            "max_api_budget": 0, "filters": {"country": "India", "state": "Maharashtra"}, "approve_estimate": True}
+    def count(**filter_fields):
+        return client.post("/api/bulk/campaigns/estimate", json={**base, "filters": {**base["filters"], **filter_fields}}).json()["matching_records"]
+    assert count() == 1  # permanent and temporary closures excluded by default
+    assert count(business_status="include_temporary") == 2
+    assert count(business_status="all") == 2
+    assert count(cities=["Nagpur"]) == 1
+    assert count(cities=["Nagpur", "Pune"], business_status="include_temporary") == 2
+    assert count(website_status="not_listed", business_status="include_temporary") == 1
+    assert count(min_rating=4.5) == 1 and count(max_reviews=20, business_status="include_temporary") == 1
+    assert client.post("/api/bulk/campaigns/estimate", json={**base, "max_api_budget": 1}).status_code == 422
+
+    async def fail_enqueue(_):
+        raise RuntimeError("queue unavailable")
+
+    monkeypatch.setattr(bulk, "_enqueue", fail_enqueue)
+    failed = client.post("/api/bulk/campaigns", json=base)
+    assert failed.status_code == 503
+    failed_id = client.get("/api/bulk/campaigns").json()[0]["id"]
+    assert client.get(f"/api/bulk/campaigns/{failed_id}").json()["status"] == "failed"
+    queued = []
+
+    async def enqueue(campaign_id):
+        queued.append(campaign_id)
+
+    monkeypatch.setattr(bulk, "_enqueue", enqueue)
+    assert client.post(f"/api/bulk/campaigns/{failed_id}/action", json={"action": "retry"}).status_code == 200
+    assert client.post(f"/api/bulk/campaigns/{failed_id}/action", json={"action": "pause"}).json()["status"] == "paused"
+    assert bulk.process_batch(failed_id) is False
+    assert client.get(f"/api/bulk/campaigns/{failed_id}").json()["examined"] == 0
+    assert client.post(f"/api/bulk/campaigns/{failed_id}/action", json={"action": "resume"}).json()["status"] == "queued"
+    assert queued == [failed_id, failed_id]
+    assert bulk.process_batch(failed_id) is False
+    assert client.get(f"/api/bulk/campaigns/{failed_id}").json()["qualified"] == 1
+    assert client.post(f"/api/bulk/campaigns/{failed_id}/action", json={"action": "cancel"}).status_code == 409
+
+
+def test_bulk_5000_import_checkpoint_pagination_and_exports(logged_in, monkeypatch):
+    client = logged_in
+    async def enqueue(_):
+        return None
+    monkeypatch.setattr(bulk, "_enqueue", enqueue)
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["Business Name", "Contact Number", "Website URL", "City", "State", "Country", "Full Address", "Business Status"])
+    for index in range(5000):
+        writer.writerow([f"Fixture Business {index:04d}", f"+91 90000{index:05d}", f"https://example{index}.com",
+                         "Nagpur" if index % 2 else "Pune", "Maharashtra", "India", f"{index} Test Road", "Operational"])
+    params = {"name": "Five thousand owned rows", "source": "RDS authorized test fixture", "filename": "five_thousand.csv",
+              "rights_statement": "RDS owns and may store and export every fixture business record.",
+              "storage_permitted": "true", "export_permitted": "true"}
+    dataset_response = client.post("/api/bulk/datasets", params=params, content=out.getvalue().encode())
+    assert dataset_response.status_code == 201, dataset_response.text
+    dataset = dataset_response.json()
+    assert dataset["records_count"] == 5000
+    body = {"name": "Five thousand", "dataset_id": dataset["id"], "target_count": 5000,
+            "max_api_budget": 0, "filters": {"country": "India"}, "approve_estimate": True}
+    campaign = client.post("/api/bulk/campaigns", json=body).json()
+    campaign_id = campaign["id"]
+    assert bulk.process_batch(campaign_id) is True
+    assert client.get(f"/api/bulk/campaigns/{campaign_id}").json()["examined"] == 250
+    for _ in range(19):
+        bulk.process_batch(campaign_id)
+    done = client.get(f"/api/bulk/campaigns/{campaign_id}").json()
+    assert done["status"] == "completed" and done["qualified"] == 5000 and done["examined"] == 5000
+    assert client.get(f"/api/bulk/campaigns/{campaign_id}/results?offset=4975&limit=25").json()["total"] == 5000
+    payload = {"format": "csv", "scope": "bulk_filtered", "campaign_id": campaign_id}
+    csv_response = client.post("/api/export", json=payload)
+    assert csv_response.status_code == 200 and csv_response.headers["x-export-count"] == "5000"
+    exported = list(csv.DictReader(io.StringIO(csv_response.content.decode("utf-8-sig"))))
+    assert len(exported) == 5000 and all(row["Business Name"] and row["Contact Number"] for row in exported)
+    xlsx_response = client.post("/api/export", json={**payload, "format": "xlsx"})
+    assert xlsx_response.status_code == 200 and xlsx_response.headers["x-export-count"] == "5000"
+    sheet = load_workbook(io.BytesIO(xlsx_response.content), read_only=True).active
+    assert sheet.max_row == 5001
+    first_ids = [item["id"] for item in client.get(f"/api/bulk/campaigns/{campaign_id}/results?limit=100").json()["items"]]
+    saved = client.post(f"/api/bulk/campaigns/{campaign_id}/save", json={"ids": first_ids})
+    assert saved.status_code == 200 and saved.json()["created"] == 100
+    again = client.post(f"/api/bulk/campaigns/{campaign_id}/save", json={"ids": first_ids})
+    assert again.status_code == 200 and again.json()["existing"] == 100

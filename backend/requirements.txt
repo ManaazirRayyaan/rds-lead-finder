@@ -10,3 +10,4 @@ PyJWT>=2.9,<3
 openpyxl>=3.1
 pytest>=8.0
 cryptography>=44,<47
+vercel-queue>=0.7,<1

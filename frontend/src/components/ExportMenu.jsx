@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, Download, Loader2 } from 'lucide-react';
-import { downloadExport } from '../api';
+import { api, downloadExport } from '../api';
 
 /** scopes: [{ label, scope, count?, place_ids?, lead_ids?, company_ids?, contact_ids?, q?, labelHint? }] */
 export default function ExportMenu({ scopes, notify, note = 'Only CRM-entered details and Google Place IDs are exportable. Live Google listing fields stay in the app.' }) {
@@ -11,6 +11,7 @@ export default function ExportMenu({ scopes, notify, note = 'Only CRM-entered de
   const [menuMaxHeight, setMenuMaxHeight] = useState(null);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
+  const [pending, setPending] = useState(null);
   const ref = useRef(null);
   const triggerRef = useRef(null);
   const menuRef = useRef(null);
@@ -55,15 +56,27 @@ export default function ExportMenu({ scopes, notify, note = 'Only CRM-entered de
     return () => { removeEventListener('pointerdown', close); removeEventListener('keydown', esc); };
   }, [open]);
 
+  const payload = (s, format) => ({ format, scope: s.scope, place_ids: s.place_ids || [], lead_ids: s.lead_ids || [], company_ids: s.company_ids || [], contact_ids: s.contact_ids || [], business_ids: s.business_ids || [], campaign_id: s.campaign_id || 0, q: s.q || '', website_status: s.website_status || 'all', label: s.labelHint || s.label });
+  const prepare = async (s, format) => {
+    setBusy(true);
+    setStatus('Checking exportable fields…');
+    try {
+      const stats = await api('/api/export/preview', { method: 'POST', body: payload(s, format) });
+      setPending({ s, format, stats });
+      setStatus('Review the export summary before downloading.');
+    } catch (e) { setStatus(e.message); notify(e.message, 'error'); }
+    finally { setBusy(false); }
+  };
   const run = async (s, format) => {
     setBusy(true);
     setStatus('Preparing export…');
     try {
-      const { count } = await downloadExport({ format, scope: s.scope, place_ids: s.place_ids || [], lead_ids: s.lead_ids || [], company_ids: s.company_ids || [], contact_ids: s.contact_ids || [], q: s.q || '', label: s.labelHint || s.label });
+      const { count } = await downloadExport(payload(s, format));
       const message = `Exported ${count} row${count === 1 ? '' : 's'} as ${format === 'csv' ? 'CSV' : 'Excel'}.`;
       setStatus(message);
       notify(message);
       setOpen(false);
+      setPending(null);
       requestAnimationFrame(() => triggerRef.current?.focus());
     } catch (e) { setStatus(e.message); notify(e.message, 'error'); }
     setBusy(false);
@@ -84,8 +97,8 @@ export default function ExportMenu({ scopes, notify, note = 'Only CRM-entered de
                 {s.label} {Number.isFinite(s.count) && <span className="text-muted">({s.count})</span>}
               </div>
               <div className="flex gap-1.5">
-                <button className="btn min-h-11 px-2.5 text-xs" disabled={!open || s.count === 0 || busy} onClick={() => run(s, 'csv')}>CSV</button>
-                <button className="btn min-h-11 px-2.5 text-xs" disabled={!open || s.count === 0 || busy} onClick={() => run(s, 'xlsx')}>Excel</button>
+                <button className="btn min-h-11 px-2.5 text-xs" disabled={!open || s.count === 0 || busy} onClick={() => prepare(s, 'csv')}>CSV</button>
+                <button className="btn min-h-11 px-2.5 text-xs" disabled={!open || s.count === 0 || busy} onClick={() => prepare(s, 'xlsx')}>Excel</button>
               </div>
             </div>
           ))}
@@ -94,6 +107,17 @@ export default function ExportMenu({ scopes, notify, note = 'Only CRM-entered de
           </p>
         </div>
       )}
+      {pending && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget) setPending(null); }}>
+        <section role="dialog" aria-modal="true" aria-label="Review export" className="panel w-full max-w-md space-y-4 p-5 shadow-2xl">
+          <h2 className="text-lg font-semibold">Review {pending.format === 'csv' ? 'CSV' : 'Excel'} export</h2>
+          <p className="text-sm text-muted">{pending.s.label}: {pending.stats.total} record{pending.stats.total === 1 ? '' : 's'}</p>
+          <dl className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-2 text-sm">
+            {[["With contact information", pending.stats.with_exportable_contact], ["With website", pending.stats.with_website], ["With exportable rating", pending.stats.with_exportable_rating], ["Missing core fields", pending.stats.with_missing_core_fields], ["Place ID only / source restricted", pending.stats.identifier_only]].map(([label, value]) => <div className="contents" key={label}><dt className="text-muted">{label}</dt><dd className="text-right font-medium">{value}</dd></div>)}
+          </dl>
+          <p className="text-xs leading-relaxed text-muted">{pending.stats.note}</p>
+          <div className="flex flex-wrap justify-end gap-2"><button type="button" className="btn" onClick={() => setPending(null)}>Cancel</button><button type="button" className="btn btn-primary" disabled={busy || !pending.stats.total} onClick={() => run(pending.s, pending.format)}>{busy ? 'Downloading…' : 'Download file'}</button></div>
+        </section>
+      </div>}
       <span className="sr-only" role="status" aria-live="polite">{status}</span>
     </div>
   );

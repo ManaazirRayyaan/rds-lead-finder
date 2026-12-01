@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bookmark, Bot, Building2, CircleUserRound, ContactRound, FileText, KanbanSquare, LayoutDashboard, ListTodo, LogOut, Mail, Menu, Moon, PanelLeftClose, PanelLeftOpen, Search, Settings, Sun, UsersRound, X } from 'lucide-react';
+import { Bookmark, Bot, Building2, CircleUserRound, ContactRound, Database, FileText, KanbanSquare, LayoutDashboard, ListTodo, LogOut, Mail, Menu, Moon, PanelLeftClose, PanelLeftOpen, Search, Settings, Sun, UsersRound, X } from 'lucide-react';
 import { store } from '../api';
 import logo from '../logo.png';
 
 const NAV = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'search', label: 'Find leads', icon: Search },
+  { id: 'bulk', label: 'Bulk Lead Discovery', icon: Database },
   { id: 'saved', label: 'Saved leads', icon: Bookmark },
   { id: 'companies', label: 'Companies', icon: Building2 },
   { id: 'contacts', label: 'Contacts', icon: ContactRound },
@@ -40,7 +41,7 @@ export default function Sidebar({ route, role, displayName, setTheme, isDark, on
   const [mobileOpen, setMobileOpen] = useState(false);
   const drawerRef = useRef(null);
   const menuButtonRef = useRef(null);
-  const nav = NAV.filter(({ id }) => !['search', 'saved', 'communications', 'templates', 'automation'].includes(id) || ['owner', 'sales_manager', 'sales_executive'].includes(role));
+  const nav = NAV.filter(({ id }) => !['search', 'bulk', 'saved', 'communications', 'templates', 'automation'].includes(id) || ['owner', 'sales_manager', 'sales_executive'].includes(role));
   const current = nav.find((item) => item.id === route)?.label || 'RDS CRM';
   const toggleTheme = () => setTheme(isDark ? 'light' : 'dark');
   const toggleCollapsed = () => {

@@ -9,6 +9,7 @@ import Login from './pages/Login';
 import { DEFAULT_SEARCH_PARAMS, normalizeSearchParams, validateSearchFilters } from './searchFilters';
 
 const Search = lazy(() => import('./pages/Search'));
+const BulkDiscovery = lazy(() => import('./pages/BulkDiscovery'));
 const Saved = lazy(() => import('./pages/Saved'));
 const Settings = lazy(() => import('./pages/Settings'));
 const CRM = lazy(() => import('./pages/CRM'));
@@ -16,7 +17,7 @@ const Communications = lazy(() => import('./pages/Communications'));
 const TemplateLibrary = lazy(() => import('./pages/Communications').then((module) => ({ default: module.TemplateLibrary })));
 const SalesAutomation = lazy(() => import('./pages/SalesAutomation'));
 
-const ROUTES = ['dashboard', 'search', 'saved', 'companies', 'contacts', 'pipeline', 'communications', 'templates', 'tasks', 'team', 'automation', 'settings', 'terms', 'privacy'];
+const ROUTES = ['dashboard', 'search', 'bulk', 'saved', 'companies', 'contacts', 'pipeline', 'communications', 'templates', 'tasks', 'team', 'automation', 'settings', 'terms', 'privacy'];
 
 async function loadIdentity(username) {
   const [roleResult, profileResult] = await Promise.allSettled([
@@ -275,6 +276,7 @@ export default function App() {
           <Suspense fallback={<div className="panel p-6 text-sm text-muted" role="status">Opening page…</div>}>
           {route === 'dashboard' && <Dashboard status={status} search={search} recent={recent} onRerun={rerun} go={go} />}
           {route === 'search' && <Search search={search} setSearch={setSearch} runSearch={runSearch} clearSearch={clearSearch} savedIds={savedIds} saveLeads={saveLeads} notify={notify} onAddToCRM={addToCRM} />}
+          {route === 'bulk' && <BulkDiscovery notify={notify} />}
           {route === 'saved' && <Saved notify={notify} onChanged={refresh} onAddToCRM={addToCRM} canDelete={['owner', 'sales_manager'].includes(role)} />}
           {['companies', 'contacts', 'pipeline', 'tasks', 'team'].includes(route) && <CRM section={route} recordId={recordId} notify={notify} role={role} username={auth.username} />}
           {route === 'communications' && <Communications notify={notify} role={role} />}

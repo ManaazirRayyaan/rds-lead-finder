@@ -4,6 +4,8 @@ import io
 import re
 from collections import defaultdict
 from datetime import datetime, timezone
+from decimal import Decimal
+from typing import TypeAlias
 
 from openpyxl import Workbook
 from openpyxl.styles import Font
@@ -12,10 +14,13 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from .business_details import independent_source, profile_is_exportable
-from .models import CRMTask, Company, Contact, EmailMessage, Lead, WhatsAppMessage
+from .models import BulkCandidate, BulkCampaign, CRMTask, Company, Contact, EmailMessage, ImportDataset, ImportedBusiness, Lead, WhatsAppMessage
 from .places import maps_link
 
-COLUMNS = [
+ExportValue: TypeAlias = str | int | float | Decimal | None
+ExportRow: TypeAlias = dict[str, ExportValue]
+
+LEGACY_COLUMNS = [
     "Record Type", "Lead ID", "Company ID", "Contact ID", "Business Name",
     "Business Category", "Industry", "Business Description", "Website URL",
     "Website Status", "Business Email", "Business Phone Number",
@@ -29,9 +34,30 @@ COLUMNS = [
     "CRM Status", "Data Source", "Social Media Links", "Business Profile Data Source",
     "Business Contact Data Source", "Business Metrics Data Source", "Contact Data Source",
 ]
+PRIMARY_COLUMNS = [
+    "Business Name", "Contact Number", "Email", "WhatsApp Number", "Website URL",
+    "Website Status", "Business Category", "City", "State / Region", "Country",
+    "Full Address", "Rating", "Reviews Count", "Business Status", "Lead Source",
+    "CRM Status", "CRM Company ID", "Google Place ID", "Google Maps URL",
+]
+COLUMNS = PRIMARY_COLUMNS + [column for column in LEGACY_COLUMNS if column not in PRIMARY_COLUMNS]
 MAX_EXPORT_ROWS = 10_000
-TEXT_IDENTIFIERS = {"Business Phone Number", "WhatsApp Number", "Contact Phone", "Postal Code"}
-NUMERIC_COLUMNS = {"Rating (independent source)", "Reviews Count (independent source)"}
+TEXT_IDENTIFIERS = {"Contact Number", "Business Phone Number", "WhatsApp Number", "Contact Phone", "Postal Code"}
+
+
+def preview(data: list[dict]) -> dict:
+    missing = sum(not row.get("Business Name") or not row.get("Contact Number") or not row.get("Full Address") for row in data)
+    return {
+        "total": len(data),
+        "with_exportable_contact": sum(bool(row.get("Contact Number") or row.get("Email")) for row in data),
+        "with_website": sum(bool(row.get("Website URL")) for row in data),
+        "with_exportable_rating": sum(row.get("Rating") not in (None, "") for row in data),
+        "with_missing_core_fields": missing,
+        "identifier_only": sum(not row.get("Business Name") and bool(row.get("Google Place ID")) for row in data),
+        "excluded_due_to_source_rights": sum(not row.get("Business Name") and bool(row.get("Google Place ID")) for row in data),
+        "note": "Google Places live listing details are not copied into files. Import an independently export-authorized dataset to populate business fields.",
+    }
+NUMERIC_COLUMNS = {"Rating (independent source)", "Reviews Count (independent source)", "Rating", "Reviews Count"}
 
 
 def _google_source(source: str) -> bool:
@@ -59,7 +85,9 @@ def _safe_cell(value: object, column: str = "") -> str:
 def _visible_companies(db: Session, ids: set[int], user: dict) -> dict[int, Company]:
     if not ids:
         return {}
-    stmt = select(Company).where(Company.id.in_(ids), Company.crm_saved.is_(True))
+    stmt = select(Company).outerjoin(ImportDataset, Company.imported_dataset_id == ImportDataset.id).where(
+        Company.id.in_(ids), Company.crm_saved.is_(True),
+        or_(Company.imported_dataset_id.is_(None), ImportDataset.export_permitted.is_(True)))
     if user["role"] == "sales_executive":
         stmt = stmt.where(Company.assigned_to == user["username"])
     return {company.id: company for company in db.scalars(stmt)}
@@ -104,7 +132,7 @@ def _row(lead=None, company=None, contact=None, *, place_id="", last=None, due=N
     contact_sourced = bool(contact and contact.data_source.strip() and contact_allowed)
     followups = (due.get((coid, cid), []) + (due.get((coid, None), []) if cid else [])) if due else []
     name = " ".join(filter(None, [contact.first_name, contact.last_name])) if contact_allowed and not business_contact else ""
-    return {
+    row = {
         "Record Type": "Saved lead" if lead else "CRM company/contact" if company and contact else "CRM contact" if contact else "CRM company" if company else "Search result (Place ID only)",
         "Lead ID": str(lead.id) if lead else "", "Company ID": str(coid) if coid else "",
         "Contact ID": str(cid) if cid else "", "Business Name": company.name if profile_allowed else "",
@@ -142,6 +170,48 @@ def _row(lead=None, company=None, contact=None, *, place_id="", last=None, due=N
         "Business Metrics Data Source": company.metrics_data_source if company else "",
         "Contact Data Source": contact.data_source if contact else "",
     }
+    return _aliases(row)
+
+
+def _aliases(row: ExportRow) -> ExportRow:
+    row["Contact Number"] = row.get("Business Phone Number", "")
+    row["Email"] = row.get("Business Email", "")
+    row["Full Address"] = row.get("Street Address", "")
+    row["Rating"] = row.get("Rating (independent source)", "")
+    row["Reviews Count"] = row.get("Reviews Count (independent source)", "")
+    row["Business Status"] = row.get("Business Operating Status", "")
+    row["CRM Company ID"] = row.get("Company ID", "")
+    return row
+
+
+def _imported_row(business: ImportedBusiness, dataset: ImportDataset, *, lead=None,
+                  company=None, contact=None, last=None, due=None) -> ExportRow:
+    """Merge an export-authorized import with a CRM row, never with live Maps data."""
+    row = _row(lead, company, contact, place_id=business.place_id, last=last, due=due)
+    values = {
+        "Business Name": business.name, "Business Category": business.category,
+        "Website URL": business.website,
+        "Website Status": {"listed": "Website Listed", "not_listed": "No Website Listed"}.get(business.website_status, "Unknown"),
+        "Business Email": business.email, "Business Phone Number": business.phone,
+        "WhatsApp Number": business.whatsapp,
+        "Street Address": business.address, "City": business.city, "State / Region": business.state,
+        "Country": business.country, "Rating (independent source)": business.rating,
+        "Reviews Count (independent source)": business.reviews_count,
+        "Business Operating Status": business.operating_status,
+        "Business Profile Data Source": dataset.source_label,
+        "Business Contact Data Source": dataset.source_label if business.phone or business.email else "",
+        "Business Metrics Data Source": dataset.source_label if business.rating is not None or business.reviews_count is not None else "",
+    }
+    for key, value in values.items():
+        if row.get(key) in (None, "", "Unknown") and value not in (None, ""):
+            row[key] = value
+    row["Record Type"] = row["Record Type"] if lead or company else "Imported business"
+    row["Lead Source"] = row["Lead Source"] or dataset.source_label
+    row["Data Source"] = dataset.source_label
+    row["Associated Business"] = row["Associated Business"] or business.name
+    row["Google Place ID"] = row["Google Place ID"] or business.place_id
+    row["Google Maps URL"] = row["Google Maps URL"] or (maps_link(business.place_id) if business.place_id else "")
+    return _aliases(row)
 
 
 def _preferred_contact(contacts: list[Contact], preferred_id: int | None = None) -> Contact | None:
@@ -155,9 +225,33 @@ def _preferred_contact(contacts: list[Contact], preferred_id: int | None = None)
 
 
 def collect_rows(db: Session, *, scope: str, user: dict, place_ids: list[str],
-                 lead_ids: list[int], company_ids: list[int], contact_ids: list[int], q: str):
+                 lead_ids: list[int], company_ids: list[int], contact_ids: list[int], q: str,
+                 campaign_id: int = 0, business_ids: list[int] | None = None, website_status: str = "all") -> list[ExportRow]:
     """Fetch every matching CRM record without the UI's pagination limit."""
     q = q.strip()
+    if scope in {"bulk_filtered", "bulk_selected"}:
+        if not campaign_id:
+            raise ValueError("Choose a bulk campaign.")
+        campaign = db.get(BulkCampaign, campaign_id)
+        if not campaign or (user["role"] == "sales_executive" and campaign.owner != user["username"]):
+            raise ValueError("Bulk campaign not found.")
+        stmt = select(ImportedBusiness, ImportDataset).join(BulkCandidate, BulkCandidate.business_id == ImportedBusiness.id).join(
+            ImportDataset, ImportDataset.id == ImportedBusiness.dataset_id).where(
+            BulkCandidate.campaign_id == campaign_id, ImportDataset.export_permitted.is_(True))
+        if scope == "bulk_selected":
+            stmt = stmt.where(ImportedBusiness.id.in_(business_ids or []))
+        if q:
+            needle = f"%{q}%"
+            stmt = stmt.where(or_(ImportedBusiness.name.ilike(needle), ImportedBusiness.city.ilike(needle),
+                                  ImportedBusiness.state.ilike(needle), ImportedBusiness.category.ilike(needle)))
+        if website_status != "all":
+            stmt = stmt.where(ImportedBusiness.website_status == website_status)
+        pairs = db.execute(stmt.order_by(ImportedBusiness.id).limit(MAX_EXPORT_ROWS + 1)).all()
+        if len(pairs) > MAX_EXPORT_ROWS:
+            raise ValueError("Too many records for one export.")
+        visible = _visible_companies(db, {business.company_id for business, _ in pairs if business.company_id}, user)
+        return [_imported_row(business, dataset, company=visible.get(business.company_id))
+                for business, dataset in pairs]
     leads, companies, contacts = [], [], []
     if scope in {"results", "selected", "saved", "saved_selected"}:
         stmt = select(Lead).outerjoin(Company, Lead.company_id == Company.id)
@@ -202,6 +296,15 @@ def collect_rows(db: Session, *, scope: str, user: dict, place_ids: list[str],
     company_set |= {company.id for company in companies}
     company_set |= {contact.company_id for contact in contacts if contact.company_id}
     company_map = _visible_companies(db, company_set, user)
+    imported_by_place = {}
+    if scope in {"results", "selected", "saved", "saved_selected"}:
+        wanted_places = set(place_ids) if scope in {"results", "selected"} else {lead.place_id for lead in leads}
+        if wanted_places:
+            imported_stmt = select(ImportedBusiness, ImportDataset).join(
+                ImportDataset, ImportDataset.id == ImportedBusiness.dataset_id).where(
+                ImportedBusiness.place_id.in_(wanted_places), ImportDataset.export_permitted.is_(True))
+            for imported, dataset in db.execute(imported_stmt.order_by(ImportedBusiness.id.desc())):
+                imported_by_place.setdefault(imported.place_id, (imported, dataset))
     related = defaultdict(list)
     if scope != "contacts" and scope != "contacts_selected" and company_map:
         related_stmt = select(Contact).where(Contact.company_id.in_(company_map))
@@ -226,11 +329,15 @@ def collect_rows(db: Session, *, scope: str, user: dict, place_ids: list[str],
         for pid in ordered:
             lead = by_place.get(pid)
             if lead is None:
-                output.append(_row(place_id=pid))
+                imported = imported_by_place.get(pid)
+                output.append(_imported_row(*imported) if imported else _row(place_id=pid))
                 continue
             company = company_map.get(lead.company_id)
             linked = related.get(company.id, []) if company else []
-            output.append(_row(lead, company, _preferred_contact(linked, lead.contact_id), last=last, due=due))
+            imported = imported_by_place.get(pid)
+            contact = _preferred_contact(linked, lead.contact_id)
+            output.append(_imported_row(*imported, lead=lead, company=company, contact=contact, last=last, due=due)
+                          if imported else _row(lead, company, contact, last=last, due=due))
     elif scope in {"companies", "companies_selected"}:
         if scope == "companies_selected":
             by_id = {company.id: company for company in companies}
@@ -248,7 +355,7 @@ def collect_rows(db: Session, *, scope: str, user: dict, place_ids: list[str],
     return output
 
 
-def to_csv(data: list[dict[str, str]]) -> bytes:
+def to_csv(data: list[ExportRow]) -> bytes:
     buf = io.StringIO(newline="")
     writer = csv.DictWriter(buf, fieldnames=COLUMNS, lineterminator="\r\n")
     writer.writeheader()
@@ -256,7 +363,7 @@ def to_csv(data: list[dict[str, str]]) -> bytes:
     return ("\ufeff" + buf.getvalue()).encode("utf-8")
 
 
-def to_xlsx(data: list[dict[str, str]]) -> bytes:
+def to_xlsx(data: list[ExportRow]) -> bytes:
     wb = Workbook()
     ws = wb.active
     ws.title = "RDS CRM Export"
@@ -264,19 +371,19 @@ def to_xlsx(data: list[dict[str, str]]) -> bytes:
     for cell in ws[1]:
         cell.font = Font(bold=True)
     maps_column = COLUMNS.index("Google Maps URL") + 1
-    for row in data:
+    for row_number, row in enumerate(data, start=2):
         # XLSX cells are stored as strings, so Excel preserves '+' and leading
         # zeroes without the CSV apostrophe prefix. Only '=' needs escaping.
         ws.append([
-            float(row[column]) if column == "Rating (independent source)" and row.get(column) not in (None, "") else
-            int(row[column]) if column == "Reviews Count (independent source)" and row.get(column) not in (None, "") else
+            float(row[column]) if column in {"Rating", "Rating (independent source)"} and row.get(column) not in (None, "") else
+            int(row[column]) if column in {"Reviews Count", "Reviews Count (independent source)"} and row.get(column) not in (None, "") else
             "'" + str(row.get(column)) if str(row.get(column) or "").startswith("=") else str(row.get(column) or "")
             for column in COLUMNS
         ])
         if row.get("Google Maps URL"):
-            ws.cell(row=ws.max_row, column=maps_column).hyperlink = row["Google Maps URL"]
+            ws.cell(row=row_number, column=maps_column).hyperlink = row["Google Maps URL"]
         for column in TEXT_IDENTIFIERS:
-            ws.cell(row=ws.max_row, column=COLUMNS.index(column) + 1).number_format = "@"
+            ws.cell(row=row_number, column=COLUMNS.index(column) + 1).number_format = "@"
     for idx, column in enumerate(COLUMNS, start=1):
         ws.column_dimensions[get_column_letter(idx)].width = min(48, max(16, len(column) + 2))
     ws.freeze_panes = "E2"

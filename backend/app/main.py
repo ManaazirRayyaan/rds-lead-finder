@@ -32,6 +32,7 @@ from .communications import router as communications_router
 from .account import router as account_router
 from .whatsapp import router as whatsapp_router
 from .automation import router as automation_router
+from .bulk import router as bulk_router
 from .db import SessionLocal, get_db
 from .models import Company, Lead
 from .places import PlacesClient, PlacesError
@@ -115,6 +116,7 @@ def health(db: Session = Depends(get_db)):
         db.execute(text("SELECT 1 FROM crm_discovery_campaigns LIMIT 1"))
         db.execute(text("SELECT 1 FROM crm_email_templates LIMIT 1"))
         db.execute(text("SELECT crm_saved FROM crm_companies LIMIT 1"))
+        db.execute(text("SELECT 1 FROM crm_import_datasets LIMIT 1"))
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=503, detail="Database is unavailable or CRM migrations are pending.") from exc
     return {"status": "ok"}
@@ -300,7 +302,7 @@ def export(body: ExportRequest, user: dict = Depends(actor), db: Session = Depen
     required = {
         "results": body.place_ids, "selected": body.place_ids,
         "saved_selected": body.lead_ids, "companies_selected": body.company_ids,
-        "contacts_selected": body.contact_ids,
+        "contacts_selected": body.contact_ids, "bulk_selected": body.business_ids,
     }
     if body.scope in required and not required[body.scope]:
         raise HTTPException(400, "Select records or run a search before exporting.")
@@ -308,6 +310,7 @@ def export(body: ExportRequest, user: dict = Depends(actor), db: Session = Depen
         data = exporter.collect_rows(
             db, scope=body.scope, user=user, place_ids=body.place_ids, lead_ids=body.lead_ids,
             company_ids=body.company_ids, contact_ids=body.contact_ids, q=body.q,
+            campaign_id=body.campaign_id, business_ids=body.business_ids, website_status=body.website_status,
         )
     except ValueError as exc:
         raise HTTPException(413, str(exc)) from exc
@@ -331,8 +334,22 @@ def export(body: ExportRequest, user: dict = Depends(actor), db: Session = Depen
     )
 
 
+@api.post("/export/preview", dependencies=[Depends(sales_access)])
+def export_preview(body: ExportRequest, user: dict = Depends(actor), db: Session = Depends(get_db)):
+    try:
+        rows = exporter.collect_rows(
+            db, scope=body.scope, user=user, place_ids=body.place_ids, lead_ids=body.lead_ids,
+            company_ids=body.company_ids, contact_ids=body.contact_ids, q=body.q,
+            campaign_id=body.campaign_id, business_ids=body.business_ids, website_status=body.website_status,
+        )
+    except ValueError as exc:
+        raise HTTPException(413, str(exc)) from exc
+    return exporter.preview(rows)
+
+
 app.include_router(auth_api)
 app.include_router(api)
+app.include_router(bulk_router)
 app.include_router(crm_router)
 app.include_router(communications_router)
 app.include_router(account_router)

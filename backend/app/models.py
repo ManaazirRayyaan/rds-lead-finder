@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, LargeBinary, Numeric, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, LargeBinary, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base
@@ -82,6 +82,7 @@ class Company(Base):
     place_id: Mapped[str | None] = mapped_column(String(255), unique=True, index=True, nullable=True)
     # A legacy Place-ID placeholder is not a converted CRM company.
     crm_saved: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
+    imported_dataset_id: Mapped[int | None] = mapped_column(ForeignKey("crm_import_datasets.id"), nullable=True, index=True)
     website: Mapped[str] = mapped_column(String(500), default="")
     industry: Mapped[str] = mapped_column(String(150), default="")
     category: Mapped[str] = mapped_column(String(150), default="", server_default="")
@@ -332,3 +333,78 @@ class DiscoveredProspect(Base):
     status: Mapped[str] = mapped_column(String(20), default="review")
     assigned_to: Mapped[str] = mapped_column(String(100), default="")
     discovered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class ImportDataset(Base):
+    """User-attested independent data; never a cache of Google Places content."""
+
+    __tablename__ = "crm_import_datasets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(150))
+    source_label: Mapped[str] = mapped_column(String(255))
+    imported_by: Mapped[str] = mapped_column(String(100))
+    rights_statement: Mapped[str] = mapped_column(Text)
+    storage_permitted: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    export_permitted: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    outreach_permitted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    records_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class ImportedBusiness(Base):
+    __tablename__ = "crm_imported_businesses"
+    __table_args__ = (UniqueConstraint("dataset_id", "source_row", name="uq_imported_business_source_row"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    dataset_id: Mapped[int] = mapped_column(ForeignKey("crm_import_datasets.id"), index=True)
+    source_row: Mapped[int] = mapped_column(Integer)
+    identity_key: Mapped[str] = mapped_column(String(255), index=True)
+    name: Mapped[str] = mapped_column(String(255))
+    phone: Mapped[str] = mapped_column(String(100), default="")
+    email: Mapped[str] = mapped_column(String(255), default="")
+    whatsapp: Mapped[str] = mapped_column(String(100), default="")
+    website: Mapped[str] = mapped_column(String(500), default="")
+    website_status: Mapped[str] = mapped_column(String(20), default="unknown")
+    category: Mapped[str] = mapped_column(String(150), default="")
+    city: Mapped[str] = mapped_column(String(100), default="", index=True)
+    state: Mapped[str] = mapped_column(String(100), default="", index=True)
+    country: Mapped[str] = mapped_column(String(100), default="", index=True)
+    district: Mapped[str] = mapped_column(String(100), default="")
+    address: Mapped[str] = mapped_column(Text, default="")
+    rating: Mapped[float | None] = mapped_column(Numeric(2, 1), nullable=True)
+    reviews_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    operating_status: Mapped[str] = mapped_column(String(30), default="unknown")
+    place_id: Mapped[str] = mapped_column(String(255), default="", index=True)
+    company_id: Mapped[int | None] = mapped_column(ForeignKey("crm_companies.id"), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class BulkCampaign(Base):
+    __tablename__ = "crm_bulk_campaigns"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(150))
+    dataset_id: Mapped[int] = mapped_column(ForeignKey("crm_import_datasets.id"), index=True)
+    owner: Mapped[str] = mapped_column(String(100))
+    filters_json: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20), default="queued", index=True)
+    target_count: Mapped[int] = mapped_column(Integer)
+    cursor_id: Mapped[int] = mapped_column(Integer, default=0)
+    total_source: Mapped[int] = mapped_column(Integer, default=0)
+    examined: Mapped[int] = mapped_column(Integer, default=0)
+    qualified: Mapped[int] = mapped_column(Integer, default=0)
+    duplicates: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
+
+
+class BulkCandidate(Base):
+    __tablename__ = "crm_bulk_candidates"
+    __table_args__ = (UniqueConstraint("campaign_id", "business_id", name="uq_bulk_candidate_campaign_business"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    campaign_id: Mapped[int] = mapped_column(ForeignKey("crm_bulk_campaigns.id"), index=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("crm_imported_businesses.id"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
