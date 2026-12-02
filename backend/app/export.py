@@ -55,7 +55,7 @@ def preview(data: list[dict]) -> dict:
         "with_missing_core_fields": missing,
         "identifier_only": sum(not row.get("Business Name") and bool(row.get("Google Place ID")) for row in data),
         "excluded_due_to_source_rights": sum(not row.get("Business Name") and bool(row.get("Google Place ID")) for row in data),
-        "note": "Google Places live listing details are not copied into files. Import an independently export-authorized dataset to populate business fields.",
+        "note": "Google Places live listing details are not copied into files. Discover from Overture or import an independently export-authorized dataset to populate business fields.",
     }
 NUMERIC_COLUMNS = {"Rating (independent source)", "Reviews Count (independent source)", "Rating", "Reviews Count"}
 
@@ -186,7 +186,7 @@ def _aliases(row: ExportRow) -> ExportRow:
 
 def _imported_row(business: ImportedBusiness, dataset: ImportDataset, *, lead=None,
                   company=None, contact=None, last=None, due=None) -> ExportRow:
-    """Merge an export-authorized import with a CRM row, never with live Maps data."""
+    """Merge an export-authorized source with a CRM row, never with live Maps data."""
     row = _row(lead, company, contact, place_id=business.place_id, last=last, due=due)
     values = {
         "Business Name": business.name, "Business Category": business.category,
@@ -200,12 +200,12 @@ def _imported_row(business: ImportedBusiness, dataset: ImportDataset, *, lead=No
         "Business Operating Status": business.operating_status,
         "Business Profile Data Source": dataset.source_label,
         "Business Contact Data Source": dataset.source_label if business.phone or business.email else "",
-        "Business Metrics Data Source": dataset.source_label if business.rating is not None or business.reviews_count is not None else "",
+        "Business Metrics Data Source": dataset.source_label if business.rating is not None or business.reviews_count is not None or business.operating_status != "unknown" else "",
     }
     for key, value in values.items():
         if row.get(key) in (None, "", "Unknown") and value not in (None, ""):
             row[key] = value
-    row["Record Type"] = row["Record Type"] if lead or company else "Imported business"
+    row["Record Type"] = row["Record Type"] if lead or company else "Discovered business" if dataset.provider == "overture" else "Imported business"
     row["Lead Source"] = row["Lead Source"] or dataset.source_label
     row["Data Source"] = dataset.source_label
     row["Associated Business"] = row["Associated Business"] or business.name

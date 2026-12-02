@@ -100,6 +100,7 @@ class Company(Base):
     city: Mapped[str] = mapped_column(String(100), default="")
     address: Mapped[str] = mapped_column(Text, default="")
     source: Mapped[str] = mapped_column(String(100), default="manual")
+    source_metadata: Mapped[str] = mapped_column(Text, default="", server_default="")
     assigned_to: Mapped[str] = mapped_column(String(100), default="")
     stage: Mapped[str] = mapped_column(String(50), default="New Lead")
     tags: Mapped[str] = mapped_column(Text, default="")
@@ -341,6 +342,8 @@ class ImportDataset(Base):
     __tablename__ = "crm_import_datasets"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    provider: Mapped[str] = mapped_column(String(40), default="authorized_import", server_default="authorized_import", index=True)
+    provider_release: Mapped[str] = mapped_column(String(50), default="", server_default="")
     name: Mapped[str] = mapped_column(String(150))
     source_label: Mapped[str] = mapped_column(String(255))
     imported_by: Mapped[str] = mapped_column(String(100))
@@ -359,6 +362,8 @@ class ImportedBusiness(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     dataset_id: Mapped[int] = mapped_column(ForeignKey("crm_import_datasets.id"), index=True)
     source_row: Mapped[int] = mapped_column(Integer)
+    external_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    source_metadata: Mapped[str] = mapped_column(Text, default="", server_default="")
     identity_key: Mapped[str] = mapped_column(String(255), index=True)
     name: Mapped[str] = mapped_column(String(255))
     phone: Mapped[str] = mapped_column(String(100), default="")
@@ -384,6 +389,12 @@ class BulkCampaign(Base):
     __tablename__ = "crm_bulk_campaigns"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    provider: Mapped[str] = mapped_column(String(40), default="authorized_import", server_default="authorized_import")
+    provider_release: Mapped[str] = mapped_column(String(50), default="", server_default="")
+    boundary_wkb: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    tile_grid_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
+    tile_cursor: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    max_tiles: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     name: Mapped[str] = mapped_column(String(150))
     dataset_id: Mapped[int] = mapped_column(ForeignKey("crm_import_datasets.id"), index=True)
     owner: Mapped[str] = mapped_column(String(100))

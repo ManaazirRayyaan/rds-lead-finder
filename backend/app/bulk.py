@@ -160,6 +160,7 @@ def _operating_status(record):
 
 def _dataset_out(row: ImportDataset):
     return {"id": row.id, "name": row.name, "source_label": row.source_label,
+            "provider": row.provider, "provider_release": row.provider_release,
             "records_count": row.records_count, "storage_permitted": row.storage_permitted,
             "export_permitted": row.export_permitted, "outreach_permitted": row.outreach_permitted,
             "imported_by": row.imported_by, "created_at": row.created_at}
@@ -168,7 +169,12 @@ def _dataset_out(row: ImportDataset):
 @router.get("/providers")
 def providers(user: dict = Depends(actor)):
     _allow(user, {"owner", "sales_manager", "sales_executive"})
-    return [{"id": "authorized_import", "name": "Authorized CSV/XLSX imports", "configured": True,
+    return [{"id": "overture", "name": "Overture Places", "configured": True,
+             "storage": True, "export": True, "external_api_fee": 0,
+             "supported_fields": ["name", "category", "phone", "email", "website", "address", "coordinates", "operating_status"],
+             "unsupported_fields": ["rating", "reviews_count"],
+             "coverage": "Global Places release; coverage and field completeness vary by location"},
+            {"id": "authorized_import", "name": "Authorized CSV/XLSX imports", "configured": True,
              "storage": True, "export": True, "external_api_requests": 0,
              "supported_fields": sorted(FIELDS), "coverage": "Only rows supplied in your imported files"},
             {"id": "google_places", "name": "Google Places", "configured": False,
@@ -309,11 +315,14 @@ def _filter_stmt(dataset_id: int, filters: BulkFilters):
 
 
 def _campaign_out(row: BulkCampaign):
-    return {"id": row.id, "name": row.name, "dataset_id": row.dataset_id, "status": row.status,
+    return {"id": row.id, "name": row.name, "dataset_id": row.dataset_id, "provider": row.provider,
+            "provider_release": row.provider_release, "tile_cursor": row.tile_cursor, "max_tiles": row.max_tiles,
+            "status": row.status,
             "target_count": row.target_count, "total_source": row.total_source, "examined": row.examined,
             "qualified": row.qualified, "duplicates": row.duplicates, "error": row.error,
             "filters": json.loads(row.filters_json), "created_at": row.created_at, "updated_at": row.updated_at,
-            "api_requests": 0, "estimated_api_cost": 0}
+            "api_requests": 0 if row.provider == "authorized_import" else None,
+            "estimated_api_cost": 0 if row.provider == "authorized_import" else None}
 
 
 @router.post("/campaigns/estimate")
@@ -410,7 +419,7 @@ def process_batch(campaign_id: int) -> bool:
     """Durable checkpoint: one bounded, idempotent transaction per queue delivery."""
     with SessionLocal() as db:
         row = db.scalar(select(BulkCampaign).where(BulkCampaign.id == campaign_id).with_for_update())
-        if not row or row.status not in {"queued", "running"}:
+        if not row or row.provider != "authorized_import" or row.status not in {"queued", "running"}:
             return False
         dataset = db.get(ImportDataset, row.dataset_id)
         if not dataset or not dataset.storage_permitted or not dataset.export_permitted:
@@ -549,10 +558,13 @@ def save_businesses(campaign_id: int, body: SaveBusinesses, user: dict = Depends
                 continue
         if not company:
             company = Company(crm_saved=True, imported_dataset_id=dataset.id, place_id=business.place_id or None,
-                              source=f"Import: {dataset.source_label}"[:100], assigned_to=user["username"])
+                              source=(dataset.source_label if dataset.provider == "overture" else f"Import: {dataset.source_label}")[:100],
+                              assigned_to=user["username"])
             db.add(company)
         company.crm_saved = True
         company.imported_dataset_id = dataset.id
+        if business.source_metadata and not company.source_metadata:
+            company.source_metadata = business.source_metadata
         profile = {key: getattr(business, key) for key in ("name", "website", "category", "city", "state", "country", "address", "website_status")}
         contact = {key: getattr(business, key) for key in ("phone", "email")}
         metrics = {key: getattr(business, key) for key in ("rating", "reviews_count", "operating_status")}

@@ -33,6 +33,7 @@ from .account import router as account_router
 from .whatsapp import router as whatsapp_router
 from .automation import router as automation_router
 from .bulk import router as bulk_router
+from .overture import router as overture_router
 from .db import SessionLocal, get_db
 from .models import Company, Lead
 from .places import PlacesClient, PlacesError
@@ -350,6 +351,7 @@ def export_preview(body: ExportRequest, user: dict = Depends(actor), db: Session
 app.include_router(auth_api)
 app.include_router(api)
 app.include_router(bulk_router)
+app.include_router(overture_router)
 app.include_router(crm_router)
 app.include_router(communications_router)
 app.include_router(account_router)

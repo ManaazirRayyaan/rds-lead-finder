@@ -44,6 +44,7 @@ from app.config import get_settings  # noqa: E402
 from app import communications  # noqa: E402
 from app import whatsapp  # noqa: E402
 from app import bulk  # noqa: E402
+from app import overture  # noqa: E402
 from cryptography.fernet import Fernet  # noqa: E402
 import hashlib  # noqa: E402
 import hmac  # noqa: E402
@@ -874,7 +875,7 @@ def test_upgrade_existing_0003_schema_with_saved_leads(tmp_path, monkeypatch):
         conn.exec_driver_sql("INSERT INTO leads (place_id, notes, created_at, updated_at) VALUES (?, ?, ?, ?)", ("old-place", "preserve note", now, now))
     command.upgrade(cfg, "head")
     with engine.connect() as conn:
-        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0012"
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0013"
         assert conn.exec_driver_sql("SELECT place_id, notes FROM leads").one() == ("old-place", "preserve note")
         assert conn.exec_driver_sql("SELECT count(*) FROM leads WHERE company_id IS NOT NULL").scalar_one() == 1
         assert conn.exec_driver_sql("SELECT count(*) FROM crm_companies WHERE place_id = 'old-place'").scalar_one() == 1
@@ -1200,3 +1201,145 @@ def test_bulk_5000_import_checkpoint_pagination_and_exports(logged_in, monkeypat
     assert saved.status_code == 200 and saved.json()["created"] == 100
     again = client.post(f"/api/bulk/campaigns/{campaign_id}/save", json={"ids": first_ids})
     assert again.status_code == 200 and again.json()["existing"] == 100
+
+
+def test_overture_no_upload_campaign_checkpoint_export_and_crm(logged_in, monkeypatch):
+    """Exercise the whole no-upload path without relying on a remote release in CI."""
+    from shapely.geometry import box
+
+    queued = []
+
+    async def enqueue(campaign_id):
+        queued.append(campaign_id)
+
+    def boundary(iso3, level, name="", within=None):
+        assert iso3 == "IND"
+        assert (level, name) in {("ADM1", "Maharashtra"), ("ADM0", "")}
+        return box(72, 15, 75, 18), {"shapeName": name or "India"}, {
+            "boundarySource": "geoBoundaries test", "boundaryLicense": "CC BY"}
+
+    def scan(release, tile, geometry, filters, remaining):
+        assert release == "2026-11-18.0" and geometry.covers(box(73, 16, 73.1, 16.1))
+        assert remaining == 100 and filters["category"] == "Dental Clinics"
+        return [{"external_id": "ov-real-shaped-1", "name": "Example Dental Studio", "phone": "+919876543210",
+                 "email": "office@example.org", "website": "https://example.org", "website_status": "listed",
+                 "category": "dental_clinic", "city": "Pune", "state": "Maharashtra", "country": "India",
+                 "district": "", "address": "12 Main Road, Pune", "operating_status": "operational",
+                 "source_metadata": json.dumps({"release": release, "sources": [{"dataset": "fixture"}]})}], 4
+
+    monkeypatch.setattr(bulk, "_enqueue", enqueue)
+    monkeypatch.setattr(overture, "_enqueue", enqueue)
+    monkeypatch.setattr(overture, "_boundary", boundary)
+    monkeypatch.setattr(overture, "_release", lambda: "2026-11-18.0")
+    monkeypatch.setattr(overture, "_scan", scan)
+    assert logged_in.get("/api/bulk/datasets").json() == []
+    body = {"name": "No-upload state search", "country": "India", "state": "Maharashtra",
+            "scope": "state", "category": "Dental Clinics", "target_count": 100,
+            "max_tiles": 1, "approve_estimate": True}
+    estimate = logged_in.post("/api/bulk/overture/estimate", json=body)
+    assert estimate.status_code == 200 and estimate.json()["tiles_budgeted"] == 1
+    started = logged_in.post("/api/bulk/overture/campaigns", json=body)
+    assert started.status_code == 201, started.text
+    campaign_id = started.json()["id"]
+    assert queued == [campaign_id]
+    assert overture.process_batch(campaign_id) is False
+    assert overture.process_batch(campaign_id) is False  # duplicate queue delivery
+    campaign = logged_in.get(f"/api/bulk/campaigns/{campaign_id}").json()
+    assert campaign["status"] == "completed" and campaign["qualified"] == 1 and campaign["tile_cursor"] == 1
+    listed = logged_in.get(f"/api/bulk/campaigns/{campaign_id}/results").json()
+    assert listed["total"] == 1 and listed["items"][0]["phone"] == "+919876543210"
+    assert listed["items"][0]["crm_status"] == "Not Saved"
+    payload = {"format": "csv", "scope": "bulk_filtered", "campaign_id": campaign_id}
+    csv_response = logged_in.post("/api/export", json=payload)
+    assert csv_response.status_code == 200
+    record = list(csv.DictReader(io.StringIO(csv_response.content.decode("utf-8-sig"))))[0]
+    assert record["Business Name"] == "Example Dental Studio" and record["City"] == "Pune"
+    assert record["Contact Number"] == "'+919876543210" and record["Website URL"] == "https://example.org"
+    assert record["Rating"] == "" and record["Reviews Count"] == ""
+    xlsx_response = logged_in.post("/api/export", json={**payload, "format": "xlsx"})
+    assert xlsx_response.status_code == 200
+    sheet = load_workbook(io.BytesIO(xlsx_response.content), read_only=True).active
+    columns = {cell.value: cell.column for cell in sheet[1]}
+    assert sheet.max_row == 2 and sheet.cell(2, columns["Business Name"]).value == "Example Dental Studio"
+    assert sheet.cell(2, columns["Contact Number"]).value == "+919876543210"
+    business_id = listed["items"][0]["id"]
+    saved = logged_in.post(f"/api/bulk/campaigns/{campaign_id}/save", json={"ids": [business_id]})
+    assert saved.status_code == 200 and saved.json()["created"] == 1
+    company_id = saved.json()["items"][0]["company_id"]
+    profile = logged_in.get(f"/api/crm/companies/{company_id}")
+    assert profile.status_code == 200
+    assert profile.json()["name"] == "Example Dental Studio"
+    assert profile.json()["phone"] == "+919876543210"
+    assert logged_in.get(f"/api/bulk/campaigns/{campaign_id}/results").json()["items"][0]["crm_status"] == "Saved"
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count()).select_from(ImportedBusiness)) == 1
+        assert db.scalar(select(Company).where(Company.id == company_id)).source_metadata
+
+
+def test_overture_scope_normalization_and_country_tile_budget(logged_in, monkeypatch):
+    from shapely.geometry import box
+
+    async def enqueue(_):
+        return None
+
+    def boundary(iso3, level, name="", within=None):
+        assert iso3 == "IND" and level == "ADM0" and not name
+        return box(70, 15, 80, 25), {}, {"boundarySource": "geoBoundaries", "boundaryLicense": "CC BY"}
+
+    monkeypatch.setattr(overture, "_enqueue", enqueue)
+    monkeypatch.setattr(overture, "_boundary", boundary)
+    monkeypatch.setattr(overture, "_release", lambda: "2026-11-18.0")
+    body = {"name": "Country budget", "country": "India", "state": "Maharashtra", "scope": "country",
+            "category": "Dental Clinics", "target_count": 10, "max_tiles": 1, "approve_estimate": True}
+    estimate = logged_in.post("/api/bulk/overture/estimate", json=body).json()
+    assert estimate["tiles_total"] == 4 and estimate["tiles_budgeted"] == 1
+    created = logged_in.post("/api/bulk/overture/campaigns", json=body)
+    assert created.status_code == 201, created.text
+    campaign = created.json()
+    assert campaign["filters"]["state"] == "" and campaign["max_tiles"] == 1
+
+
+def test_overture_dental_taxonomy_excludes_student_union():
+    import re
+
+    pattern = re.compile(overture._category_pattern("Dental Clinics"), re.IGNORECASE)
+    assert all(pattern.search(value) for value in ("dental_clinic", "general_dentistry", "pediatric_dentistry"))
+    assert not pattern.search("student_union") and not pattern.search("dental_supply_store")
+    assert overture._region_name("IN-MP", "IN") == "Madhya Pradesh"
+    assert overture._region_name("MP", "IN") == "Madhya Pradesh"
+
+
+@pytest.mark.skipif(os.getenv("OVERTURE_LIVE") != "1", reason="opt-in live Overture provider acceptance test")
+def test_overture_live_maharashtra_100_no_upload_export_crm(logged_in, monkeypatch):
+    """Run with OVERTURE_LIVE=1 after an Overture release, including real Parquet access."""
+    async def enqueue(_):
+        return None
+
+    monkeypatch.setattr(overture, "_enqueue", enqueue)
+    assert logged_in.get("/api/bulk/datasets").json() == []
+    body = {"name": "Live Maharashtra dental acceptance", "country": "India", "state": "Maharashtra",
+            "scope": "state", "category": "Dental Clinics", "target_count": 100,
+            "max_tiles": 20, "approve_estimate": True}
+    created = logged_in.post("/api/bulk/overture/campaigns", json=body)
+    assert created.status_code == 201, created.text
+    campaign_id = created.json()["id"]
+    for _ in range(20):
+        if not overture.process_batch(campaign_id):
+            break
+    campaign = logged_in.get(f"/api/bulk/campaigns/{campaign_id}").json()
+    assert campaign["status"] == "completed" and campaign["qualified"] > 0
+    rows = logged_in.get(f"/api/bulk/campaigns/{campaign_id}/results?limit=100").json()["items"]
+    assert rows and any(row["name"] and row["phone"] and row["city"] for row in rows)
+    import re
+    assert all(re.search(overture._category_pattern("Dental Clinics"), row["category"], re.IGNORECASE) for row in rows)
+    payload = {"scope": "bulk_filtered", "format": "csv", "campaign_id": campaign_id}
+    csv_response = logged_in.post("/api/export", json=payload)
+    xlsx_response = logged_in.post("/api/export", json={**payload, "format": "xlsx"})
+    assert csv_response.status_code == xlsx_response.status_code == 200
+    csv_rows = list(csv.DictReader(io.StringIO(csv_response.content.decode("utf-8-sig"))))
+    assert len(csv_rows) == campaign["qualified"]
+    sheet = load_workbook(io.BytesIO(xlsx_response.content), read_only=True).active
+    assert sheet.max_row == len(csv_rows) + 1
+    saved = logged_in.post(f"/api/bulk/campaigns/{campaign_id}/save", json={"ids": [rows[0]["id"]]})
+    assert saved.status_code == 200 and saved.json()["created"] == 1
+    assert logged_in.get(f"/api/crm/companies/{saved.json()['items'][0]['company_id']}").json()["name"]

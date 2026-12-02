@@ -1,6 +1,6 @@
-# RDS CRM (staged implementation)
+# RDS CRM
 
-An incremental CRM upgrade of the existing RDS Lead Finder for Rayyaan Digital Studio. The Google Maps lead finder remains intact. Company/contact records, saved-lead linking, editable outreach drafts, Gmail send-only OAuth, account and business settings, WhatsApp Cloud API/webhooks, and budgeted discovery campaigns are implemented in stages. See [integration setup](INTEGRATION_SETUP.md) before deploying. Real provider connections and the full requested automation suite are **not yet verified or production-ready**.
+An incremental CRM upgrade of the existing RDS Lead Finder for Rayyaan Digital Studio. The Google Maps lead finder remains intact. Company/contact records, saved-lead linking, editable outreach drafts, Gmail send-only OAuth, account and business settings, WhatsApp Cloud API/webhooks, and budgeted discovery campaigns are implemented in stages. Bulk Lead Discovery now uses a real Overture Places release by default, with licensed CSV/XLSX import as a separate secondary path. See [integration setup](INTEGRATION_SETUP.md) before deploying. Gmail/WhatsApp integrations and the full requested automation suite still require separate account configuration and are not all production-verified.
 
 The app remains private behind signed HTTP-only session cookies. The environment-configured admin is the owner and can add team users with server-enforced roles.
 
@@ -16,7 +16,7 @@ Google's Places policies let you store a **Place ID** indefinitely, but prohibit
 |---|---|
 | Place ID, your notes, timestamps, CRM relationship IDs | PostgreSQL `leads` table |
 | Name, phone, website, rating, review count, address | Fetched live from Google when shown and not cached or written to the database |
-| Exports (CSV / Excel) | Place ID and generated Maps link, plus independently entered CRM company/contact fields, notes, status and follow-up dates where present. Live Google listing fields are not exported. |
+| Exports (CSV / Excel) | Overture-discovered and independently licensed imported/CRM fields when present, plus Place ID and generated Maps link for Google-only leads. Live Google listing fields are not exported. |
 | CRM companies and contacts | RDS-entered or independently sourced information in separate CRM tables; Place ID may link a prospect without copying Google fields |
 
 Results are shown with Google Maps attribution, and the app includes Terms and Privacy pages. Review those pages, add the deployment operator's contact details, and re-read the [Places API policies](https://developers.google.com/maps/documentation/places/web-service/policies) and [Maps Platform Terms of Service](https://cloud.google.com/maps-platform/terms) before public deployment or volume outreach.
@@ -34,6 +34,14 @@ Lead Finder supports country/state text, city/locality, category/keyword and rad
 The default business-status rule accepts only `OPERATIONAL`. “Include Temporarily Closed” accepts `OPERATIONAL` and `CLOSED_TEMPORARILY`; “All Except Permanently Closed” also includes unknown and future-opening statuses. `CLOSED_PERMANENTLY` is always excluded from normal search. An unknown status is never silently treated as operational. Missing rating/count values fail an active numeric filter, including a maximum of zero. “No Website Reported” means `websiteUri` was omitted from a successful response whose field mask requested it; it is not proof the business has no website. A present but invalid website value is classified as unknown and excluded from website-specific filters.
 
 The existing search already requested `websiteUri`, `rating`, and `userRatingCount`. This change adds `businessStatus` to Text Search and Place Details field masks. No Place Details calls are added during filtering. Google documents `businessStatus` as Pro and the existing website/rating/count fields as Enterprise, so the requested search fields remain in the Text Search Enterprise SKU; **each page is still a separate billable request**. A radius search additionally performs one location-centering Text Search request, then reuses that center for later pages. Check [current Google SKU details](https://developers.google.com/maps/billing-and-pricing/sku-details/places) and your account's pricing before volume searches. `userRatingCount` is Google's count of user ratings, not necessarily written review text.
+
+## Bulk discovery without a file upload
+
+Open **Bulk Lead Discovery → Discover Businesses** (the default tab). Select a country, state, district or city scope, category, target maximum (1–5,000), and geographic tile budget, then approve the estimated processing usage. The backend resolves a [geoBoundaries](https://www.geoboundaries.org/) polygon, selects files from the current [Overture Places STAC release](https://stac.overturemaps.org/catalog.json), scans matching GeoParquet rows with Apache Arrow, checks actual coordinates against the polygon, de-duplicates Overture IDs, and saves one database checkpoint per [Vercel Queue](https://vercel.com/docs/queues) delivery. No global dataset is copied into the function, and the browser can close after starting the campaign. Pause, resume, retry and cancel are supported. The CSV/XLSX import remains under **Import Existing Dataset**.
+
+The target is a ceiling, not a coverage guarantee. A tile budget below the number of intersecting tiles searches only part of the area. Country and state scopes use polygon boundaries even if source addresses are incomplete; city scope uses the source locality text within the state boundary and can miss records with no locality. Missing websites mean **not listed in Overture**, not proof the business has none. Overture currently supplies no ratings or review counts, so those filters and export values are unavailable. Business status is included only when the source provides it. Source release, record provenance, and boundary attribution are retained. Overture data access has no provider API fee, but Vercel functions, queues, network transfer and database usage can be metered; no always-on worker is provisioned.
+
+Bulk results have server-side search, sort, website filter and pagination. Selected or all filtered results can be exported as CSV/XLSX with actual available names, phones, email, websites, addresses, location, category and status. **Save to CRM** reuses or creates a company, retains provenance and creates a business contact without assuming messaging consent. Overture Places data is published under [CDLA Permissive 2.0 / Apache 2.0 / CC0 terms](https://docs.overturemaps.org/guides/places/); boundary licenses vary by geography and are shown at estimate time.
 
 ## Setup
 
@@ -54,7 +62,7 @@ createdb rds_lead_finder                               # or use any PostgreSQL U
 alembic upgrade head
 uvicorn app.main:app --reload --port 8000
 ```
-Run the tests (they use a temporary SQLite file and a fake Google transport, no key needed): `python -m pytest`
+Run the tests (they use a temporary SQLite file and a fake Google transport, no key needed): `python -m pytest`. To additionally verify a real current Overture release end to end, run `OVERTURE_LIVE=1 python -m pytest -k overture_live` from `backend/` with network access.
 
 Saved leads now load a fast CRM-only page followed by up to 10 live Google listing details. Use **Load remaining live details** for more rows; live fields are not stored or exported. See [PERFORMANCE.md](PERFORMANCE.md) for measurements, limits, and rollout notes.
 
@@ -67,7 +75,9 @@ npm run dev          # http://localhost:5173, proxies /api to localhost:8000
 
 ## Deploy
 
-The production Docker image builds the React frontend and serves it from FastAPI. You therefore deploy one Render service and use one `onrender.com` URL; Vercel is not required.
+The live installation uses the separate Vercel projects described below. A legacy Render Blueprint can still serve the combined app, but Overture bulk jobs require the Vercel Queue subscriber or an equivalent durable worker and will not run unattended on that Blueprint alone.
+
+### Legacy Render alternative (without Overture queue processing)
 
 1. Run `python3 backend/scripts/generate_auth_config.py`. Keep the password you chose and copy the generated `ADMIN_PASSWORD_HASH` output. Render needs the complete value beginning with `$argon2id$`, not your plain-text password.
 2. Create a **private** empty GitHub repository, then push this folder. The included `.gitignore` keeps `backend/.env` and other local secrets out of Git:
@@ -88,9 +98,9 @@ The production Docker image builds the React frontend and serves it from FastAPI
 
 The supplied Blueprint uses Render's free web service and free Postgres plan for evaluation. Free Postgres expires after 30 days and has no backups; Render currently provides a 14-day grace period to upgrade before deletion. For permanent use, change the database plan from `free` to `256mb` in `render.yaml` before deploying, or upgrade it before the trial database expires.
 
-### Vercel backend alternative
+### Current Vercel backend and frontend
 
-If you deploy only the FastAPI backend to Vercel, set the Vercel project's **Root Directory** to `backend`. The included `index.py` is the serverless entrypoint and `.python-version` selects the supported Python 3.13 runtime. Add these project environment variables before deploying:
+The live deployment uses separate Vercel projects: backend (`backend/`) and frontend (`frontend/`). The included `index.py` is the backend serverless entrypoint and `.python-version` selects Python 3.13. Add these backend project environment variables before deploying:
 
 - `DATABASE_URL`: the external/pooled PostgreSQL connection string supplied by your database provider. A local socket URL does not work on Vercel.
 - `GOOGLE_MAPS_API_KEY`
@@ -101,9 +111,9 @@ If you deploy only the FastAPI backend to Vercel, set the Vercel project's **Roo
 - `ENABLE_API_DOCS=false`
 - `CORS_ORIGINS`: the exact frontend URL, such as `https://your-frontend.vercel.app`
 
-Run `alembic upgrade head` using a **direct, non-pooled** PostgreSQL connection before deploying new CRM routes. Revision `0011` adds `crm_saved`, preserving every row and relationship while classifying only completely empty, unreferenced legacy Place-ID company shells as bookmarks. Back up production and test migrations on a staging branch before rollout. For the supplied separate frontend project, `frontend/vercel.json` proxies `/api/*` to the production backend so authentication remains same-origin. Update that rewrite destination if the backend project domain changes. Set `PUBLIC_BASE_URL` to the frontend's browser-facing origin for Gmail OAuth and Meta webhook URL; see the [integration guide](INTEGRATION_SETUP.md).
+Run `alembic upgrade head` using a **direct, non-pooled** PostgreSQL connection before deploying new CRM routes. Revision `0013` adds Overture source, provenance and tile-checkpoint columns without deleting CRM records. Test migrations on a staging branch before rollout. Vercel automatically registers the Python Queue subscriber in `backend/app/bulk_worker.py`; there is no continuously running daemon. For the supplied separate frontend project, `frontend/vercel.json` proxies `/api/*` to the production backend so authentication remains same-origin. Update that rewrite destination if the backend project domain changes. Set `PUBLIC_BASE_URL` to the frontend's browser-facing origin for Gmail OAuth and Meta webhook URL; see the [integration guide](INTEGRATION_SETUP.md).
 
-Bookmarking a Maps lead saves its Place ID without creating a CRM company. **Save to CRM** explicitly creates or reuses the canonical company keyed by Place ID; `/api/crm/places/status` reports the persistent conversion state. Maps listing details appear in a field-by-field, read-only live layer and are not stored. The editable CRM layer accepts independently sourced details with provenance, and the enrichment interface can fill only missing values from a configured, storage-authorized provider. No independent provider is bundled or configured by default. If an independently obtained email or phone and its source/permission basis are entered on the company, the CRM creates or reuses one linked business contact with an empty person name. Opening a contact or company prepares editable email and WhatsApp drafts; nothing is sent automatically. Outbound drafts use an independently sourced CRM business name, never a live Maps listing name. WhatsApp Cloud API sending additionally requires approved Meta templates, complete dated consent evidence, a connected integration, and explicit owner activation; it is disabled by default.
+Bookmarking a Maps lead saves its Place ID without creating a CRM company. **Save to CRM** explicitly creates or reuses the canonical company keyed by Place ID; `/api/crm/places/status` reports the persistent conversion state. Maps listing details appear in a field-by-field, read-only live layer and are not stored. The editable CRM layer accepts independently sourced details with provenance, including Overture-discovered details. If an independently obtained email or phone and its source/permission basis are entered on the company, the CRM creates or reuses one linked business contact with an empty person name. Opening a contact or company prepares editable email and WhatsApp drafts; nothing is sent automatically. Outbound drafts use an independently sourced CRM business name, never a live Maps listing name. WhatsApp Cloud API sending additionally requires approved Meta templates, complete dated consent evidence, a connected integration, and explicit owner activation; it is disabled by default.
 
 ## API
 
@@ -113,6 +123,8 @@ Bookmarking a Maps lead saves its Place ID without creating a CRM company. **Sav
 | GET | `/api/auth/me` | Check the current signed-in administrator |
 | POST | `/api/auth/logout` | Clear the current session |
 | POST | `/api/search` | Text Search with pagination, deduped by Place ID |
+| POST | `/api/bulk/overture/estimate`, `/api/bulk/overture/campaigns` | Estimate and start a real Overture Places discovery job |
+| GET/POST | `/api/bulk/campaigns/*` | Campaign status, result pages, pause/resume/retry/cancel, and CRM save |
 | GET | `/api/leads?limit=&offset=&q=` | Saved leads page with live details (`q` searches notes) |
 | GET | `/api/leads/ids` | Saved Place IDs |
 | POST | `/api/leads` | Bookmark Place IDs without converting them into CRM companies |
@@ -135,3 +147,4 @@ Bookmarking a Maps lead saves its Place ID without creating a CRM company. **Sav
 - Login throttling is held in process memory. A multi-instance production deployment needs a shared rate limiter.
 - Saved-lead search, filter and sort apply to the page on screen, because details are fetched per page to control cost.
 - Google can retire or change a Place ID. Those leads show "Listing no longer found on Google"; remove them or search again.
+- Overture coverage and field completeness vary; there is no review/rating feed. Country searches can be partial if the approved tile budget is too low. City scope depends on source locality text. Overture taxonomy category matches are approximate outside the explicitly mapped dental-clinic category.

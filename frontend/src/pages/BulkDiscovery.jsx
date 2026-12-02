@@ -3,6 +3,7 @@ import { Database, Loader2, Search, UploadCloud } from 'lucide-react';
 import { api, uploadDataset } from '../api';
 import ExportMenu from '../components/ExportMenu';
 import PageHeader from '../components/PageHeader';
+import OvertureDiscovery from './OvertureDiscovery';
 
 const INITIAL = { name: '', dataset_id: '', target_count: 500, keyword: '', categories: '', country: '', state: '', district: '', cities: '', excluded_cities: '', website_status: 'all', business_status: 'operational_only', min_rating: '', max_rating: '', min_reviews: '', max_reviews: '' };
 const field = (label, value, onChange, props = {}) => <label className="block min-w-0 text-sm"><span className="label">{label}</span><input className="field" value={value} onChange={(e) => onChange(e.target.value)} {...props} /></label>;
@@ -11,6 +12,7 @@ const number = (text) => text === '' ? null : Number(text);
 
 export default function BulkDiscovery({ notify }) {
   const [datasets, setDatasets] = useState([]);
+  const [tab, setTab] = useState('discover');
   const [campaigns, setCampaigns] = useState([]);
   const [providers, setProviders] = useState([]);
   const [geography, setGeography] = useState([]);
@@ -29,7 +31,8 @@ export default function BulkDiscovery({ notify }) {
   const [selected, setSelected] = useState(new Set());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const selectedDataset = datasets.find((dataset) => dataset.id === Number(form.dataset_id));
+  const importedDatasets = datasets.filter((dataset) => dataset.provider !== 'overture');
+  const selectedDataset = importedDatasets.find((dataset) => dataset.id === Number(form.dataset_id));
   const update = (key) => (value) => { setForm((old) => ({ ...old, [key]: value })); setEstimate(null); setApproved(false); };
 
   const reload = useCallback(async () => {
@@ -85,9 +88,10 @@ export default function BulkDiscovery({ notify }) {
   const toggle = (id) => setSelected((old) => { const next = new Set(old); next.has(id) ? next.delete(id) : next.add(id); return next; });
 
   return <>
-    <PageHeader title="Bulk Lead Discovery">Search and export business records from files you are authorized to use. This is separate from live Google Maps search.</PageHeader>
+    <PageHeader title="Bulk Lead Discovery">Discover businesses from Overture Places or search your own licensed dataset.</PageHeader>
     {error && <div className="panel mb-5 border-red-500/40 p-4 text-sm text-red-700" role="alert">{error}</div>}
-    <div className="grid gap-5 xl:grid-cols-2">
+    <div className="mb-5 flex flex-wrap gap-2" role="tablist" aria-label="Bulk discovery mode"><button role="tab" aria-selected={tab === 'discover'} className={`btn ${tab === 'discover' ? 'btn-primary' : ''}`} onClick={() => setTab('discover')}>Discover Businesses</button><button role="tab" aria-selected={tab === 'import'} className={`btn ${tab === 'import' ? 'btn-primary' : ''}`} onClick={() => setTab('import')}>Import Existing Dataset</button></div>
+    {tab === 'discover' ? <OvertureDiscovery notify={notify} onStarted={(result) => { void reload().catch((e) => setError(e.message)); setCurrentId(result.id); setCurrent(result); setSelected(new Set()); setOffset(0); }} /> : <div className="grid gap-5 xl:grid-cols-2">
       <section className="panel space-y-4 p-5 md:p-6">
         <div className="flex items-center gap-2"><UploadCloud size={20} /><h2 className="font-semibold">Import your business data</h2></div>
         <p className="text-sm text-muted">CSV or XLSX, up to 4 MB and 20,000 rows. Required: Business Name and Country. Optional: Contact Number, Email, WhatsApp Number, WhatsApp Verified, Website URL, Website Status, Business Category, City, State, District, Full Address, Rating, Reviews Count, Business Status, Google Place ID.</p>
@@ -107,7 +111,7 @@ export default function BulkDiscovery({ notify }) {
         <p className="text-sm text-muted">Searches are limited to an imported dataset. Country/state/district/city matching uses the source’s exact values, not external boundary coverage.</p>
         <form onSubmit={estimateJob} className="grid gap-3 sm:grid-cols-2">
           {field('Campaign name', form.name, update('name'), { maxLength: 150, placeholder: 'Maharashtra dental clinics' })}
-          <label className="block text-sm"><span className="label">Dataset</span><select className="field" required value={form.dataset_id} onChange={(e) => update('dataset_id')(e.target.value)}><option value="">Choose dataset</option>{datasets.map((row) => <option value={row.id} key={row.id}>{row.name} ({row.records_count})</option>)}</select></label>
+          <label className="block text-sm"><span className="label">Dataset</span><select className="field" required value={form.dataset_id} onChange={(e) => update('dataset_id')(e.target.value)}><option value="">Choose dataset</option>{importedDatasets.map((row) => <option value={row.id} key={row.id}>{row.name} ({row.records_count})</option>)}</select></label>
           {field('Keyword', form.keyword, update('keyword'), { placeholder: 'Dental clinic' })}
           {field('Categories (comma-separated exact values)', form.categories, update('categories'), { placeholder: 'Dental clinic, Dentist' })}
           <label className="block text-sm"><span className="label">Country</span><select className="field" value={form.country} onChange={(e) => { update('country')(e.target.value); setForm((old) => ({ ...old, country: e.target.value, state: '', district: '', cities: '' })); }}><option value="">All dataset countries</option>{geos.countries.map((value) => <option key={value}>{value}</option>)}</select></label>
@@ -126,22 +130,36 @@ export default function BulkDiscovery({ notify }) {
         </form>
         {estimate && <div className="rounded-lg border border-line p-4 text-sm"><p className="font-medium">{estimate.matching_records} matching records in {selectedDataset?.name}; up to {estimate.available_up_to_target} within your target.</p><p className="mt-1 text-muted">External data API requests: 0 · estimated data API cost: 0. Vercel queue and function usage may be metered. No complete state/country coverage is promised.</p><p className="mt-1 text-xs text-muted">{estimate.geography}</p><label className="mt-3 flex items-center gap-2"><input type="checkbox" checked={approved} onChange={(e) => setApproved(e.target.checked)} /> I approve this zero-data-API-budget search.</label><button className="btn btn-primary mt-3" type="button" disabled={!approved || busy} onClick={start}>Start bulk discovery</button></div>}
       </section>
-    </div>
+    </div>}
 
     <section className="panel mt-5 p-5 md:p-6">
       <div className="mb-4 flex flex-wrap items-center gap-2"><Database size={20} /><h2 className="font-semibold">Campaigns</h2></div>
-      {!campaigns.length ? <p className="text-sm text-muted">No campaigns yet. Import a dataset, estimate a search, then start one.</p> : <div className="flex flex-wrap gap-2">{campaigns.map((item) => <button key={item.id} type="button" className={`btn ${currentId === item.id ? 'btn-primary' : ''}`} onClick={() => { setCurrentId(item.id); setCurrent(item); setOffset(0); setSelected(new Set()); }}>{item.name} · {item.status} · {item.qualified}</button>)}</div>}
+      {!campaigns.length ? <p className="text-sm text-muted">No campaigns yet. Estimate an Overture search or import a dataset to begin.</p> : <div className="flex flex-wrap gap-2">{campaigns.map((item) => <button key={item.id} type="button" className={`btn ${currentId === item.id ? 'btn-primary' : ''}`} onClick={() => { setCurrentId(item.id); setCurrent(item); setOffset(0); setSelected(new Set()); }}>{item.name} · {item.status} · {item.qualified}</button>)}</div>}
       {current && <div className="mt-5 border-t border-line pt-5">
         <div className="flex flex-wrap items-center justify-between gap-3"><h3 className="font-semibold">{current.name}</h3><div className="flex flex-wrap gap-2">{['queued', 'running'].includes(current.status) && <button className="btn" onClick={() => action('pause')}>Pause</button>}{current.status === 'paused' && <button className="btn" onClick={() => action('resume')}>Resume</button>}{current.status === 'failed' && <button className="btn" onClick={() => action('retry')}>Retry</button>}{!['completed', 'cancelled'].includes(current.status) && <button className="btn" onClick={() => action('cancel')}>Cancel</button>}</div></div>
-        <p className="mt-2 text-sm text-muted" role="status">Status: {current.status} · examined {current.examined}/{current.total_source} · qualified {current.qualified} · duplicate exclusions {current.duplicates} · target {current.target_count} · external data API requests 0</p>
+        <p className="mt-2 text-sm text-muted" role="status">Status: {current.status} · {current.provider === 'overture' ? `tiles completed ${current.tile_cursor}/${current.max_tiles} · category candidates examined ${current.examined}` : `examined ${current.examined}/${current.total_source}`} · qualified {current.qualified} · duplicate exclusions {current.duplicates} · target {current.target_count}</p>
         {current.error && <p className="mt-2 text-sm text-red-700">{current.error}</p>}
-        <p className="mt-2 text-xs text-muted">Progress is saved in the database. Coverage includes only rows in the selected import, and may be lower than the target.</p>
+        <p className="mt-2 text-xs text-muted">Progress is saved in the database. {current.provider === 'overture' ? `Source: Overture Places ${current.provider_release}. Results may be below the target when coverage or the tile budget is exhausted.` : 'Imported searches include only records in the selected file.'}</p>
         <div className="mt-5 flex flex-wrap items-end gap-2">{field('Search results', query, (value) => { setQuery(value); setOffset(0); setSelected(new Set()); }, { type: 'search', placeholder: 'Business, category, city, state' })}<label className="text-sm"><span className="label">Sort</span><select className="field" value={sort} onChange={(e) => { setSort(e.target.value); setOffset(0); }}><option value="name">Name</option><option value="city">City</option><option value="rating">Rating</option><option value="reviews">Reviews</option></select></label><label className="text-sm"><span className="label">Website</span><select className="field" value={websiteFilter} onChange={(e) => { setWebsiteFilter(e.target.value); setOffset(0); }}><option value="all">All</option><option value="listed">Listed</option><option value="not_listed">Not listed</option><option value="unknown">Unknown</option></select></label></div>
-        <div className="mt-4 flex flex-wrap items-center gap-2"><span className="text-sm text-muted">{results.total} filtered records · {selected.size} selected</span><ExportMenu notify={notify} scopes={[{ label: 'Selected businesses', scope: 'bulk_selected', count: selected.size, campaign_id: currentId, business_ids: [...selected] }, { label: 'All filtered businesses', scope: 'bulk_filtered', count: results.total, campaign_id: currentId, q: query, website_status: websiteFilter }]} note="Imported fields are exportable only under your declared source rights. Google live listing details are excluded." /><button className="btn" disabled={!selected.size || busy} onClick={saveSelected}>Save selected to CRM</button></div>
-        <div className="mt-4 overflow-x-auto"><table className="min-w-[900px] w-full text-left text-sm"><thead><tr className="border-b border-line text-muted"><th className="p-2"><input type="checkbox" aria-label="Select page" checked={allPageSelected} onChange={togglePage} /></th>{['Business', 'Phone', 'Website', 'Rating', 'Reviews', 'Status', 'City / State', 'Source', 'CRM'].map((label) => <th key={label} className="p-2 font-medium">{label}</th>)}</tr></thead><tbody>{results.items.map((row) => <tr key={row.id} className="border-b border-line/70"><td className="p-2"><input type="checkbox" aria-label={`Select ${row.name}`} checked={selected.has(row.id)} onChange={() => toggle(row.id)} /></td><td className="p-2 font-medium">{row.name}</td><td className="p-2 whitespace-nowrap">{row.phone || '—'}</td><td className="p-2">{row.website_status === 'listed' ? 'Listed' : row.website_status === 'not_listed' ? 'Not listed' : 'Unknown'}</td><td className="p-2">{row.rating ?? '—'}</td><td className="p-2">{row.reviews_count ?? '—'}</td><td className="p-2">{row.operating_status}</td><td className="p-2">{row.city || '—'}, {row.state || '—'}</td><td className="p-2">{row.source}</td><td className="p-2">{row.company_id ? <a className="text-accent underline" href={`#companies/${row.company_id}`}>Open CRM Profile</a> : <button className="text-accent underline" onClick={() => { void act(async () => { const response = await api(`/api/bulk/campaigns/${currentId}/save`, { method: 'POST', body: { ids: [row.id] } }); notify(`${response.created} company saved.`); await loadCurrent(); }); }}>Save to CRM</button>}</td></tr>)}</tbody></table>{!results.items.length && <p className="p-6 text-center text-sm text-muted">No results on this page.</p>}</div>
+        <div className="mt-4 flex flex-wrap items-center gap-2"><span className="text-sm text-muted">{results.total} filtered records · {selected.size} selected</span><ExportMenu notify={notify} scopes={[{ label: 'Selected businesses', scope: 'bulk_selected', count: selected.size, campaign_id: currentId, business_ids: [...selected] }, { label: 'All filtered businesses', scope: 'bulk_filtered', count: results.total, campaign_id: currentId, q: query, website_status: websiteFilter }]} note="Exports include available Overture or independently licensed fields. Google live listing details are excluded." /><button className="btn" disabled={!selected.size || busy} onClick={saveSelected}>Save selected to CRM</button></div>
+        <div className="mt-4 overflow-x-auto">
+          <table className="min-w-[1400px] w-full text-left text-sm">
+            <thead><tr className="border-b border-line text-muted"><th className="p-2"><input type="checkbox" aria-label="Select page" checked={allPageSelected} onChange={togglePage} /></th>{['Business', 'Phone', 'Email', 'Website URL', 'Website status', 'Category', 'City', 'State', 'Country', 'Full address', 'Rating', 'Reviews', 'Business status', 'Source', 'CRM'].map((label) => <th key={label} className="p-2 font-medium">{label}</th>)}</tr></thead>
+            <tbody>{results.items.map((row) => <tr key={row.id} className="border-b border-line/70">
+              <td className="p-2"><input type="checkbox" aria-label={`Select ${row.name}`} checked={selected.has(row.id)} onChange={() => toggle(row.id)} /></td>
+              <td className="p-2 font-medium">{row.name}</td><td className="p-2 whitespace-nowrap">{row.phone || '—'}</td><td className="p-2">{row.email || '—'}</td>
+              <td className="p-2">{row.website && /^https?:\/\//i.test(row.website) ? <a href={row.website} target="_blank" rel="noreferrer" className="text-accent underline">{row.website}</a> : row.website || '—'}</td>
+              <td className="p-2">{row.website_status === 'listed' ? 'Listed' : row.website_status === 'not_listed' ? 'Not listed' : 'Unknown'}</td>
+              <td className="p-2">{row.category || '—'}</td><td className="p-2">{row.city || '—'}</td><td className="p-2">{row.state || '—'}</td><td className="p-2">{row.country || '—'}</td><td className="p-2">{row.address || '—'}</td>
+              <td className="p-2">{row.rating ?? '—'}</td><td className="p-2">{row.reviews_count ?? '—'}</td><td className="p-2">{row.operating_status}</td><td className="p-2">{row.source}</td>
+              <td className="p-2">{row.company_id ? <a className="text-accent underline" href={`#companies/${row.company_id}`}>Open CRM Profile</a> : <button className="text-accent underline" onClick={() => { void act(async () => { const response = await api(`/api/bulk/campaigns/${currentId}/save`, { method: 'POST', body: { ids: [row.id] } }); notify(`${response.created} company saved.`); await loadCurrent(); }); }}>Save to CRM</button>}</td>
+            </tr>)}</tbody>
+          </table>
+          {!results.items.length && <p className="p-6 text-center text-sm text-muted">No results on this page.</p>}
+        </div>
         <div className="mt-4 flex items-center justify-between text-sm"><button className="btn" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 25))}>Previous</button><span>{results.total ? offset + 1 : 0}–{Math.min(offset + 25, results.total)} of {results.total}</span><button className="btn" disabled={offset + 25 >= results.total} onClick={() => setOffset(offset + 25)}>Next</button></div>
       </div>}
     </section>
-    <p className="mt-5 text-xs text-muted">Available provider: {providers.find((provider) => provider.id === 'authorized_import')?.name || 'Authorized import'}. External licensed-provider integrations and geographic boundary searches are not configured.</p>
+    <p className="mt-5 text-xs text-muted">Available providers: {providers.filter((provider) => provider.configured).map((provider) => provider.name).join(' and ') || 'Loading...'}. Overture ratings and reviews are unavailable.</p>
   </>;
 }
