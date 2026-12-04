@@ -4,6 +4,7 @@ import { api } from '../api';
 import LeadTable from '../components/LeadTable';
 import ExportMenu from '../components/ExportMenu';
 import PageHeader from '../components/PageHeader';
+import BulkImportToolbar from '../components/BulkImportToolbar';
 
 export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false }) {
   const [size, setSize] = useState(25);
@@ -15,6 +16,7 @@ export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false
   const [detailsError, setDetailsError] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [selected, setSelected] = useState(new Set());
+  const [allMatching, setAllMatching] = useState(false);
   const loadRequest = useRef(0);
   const controllerRef = useRef(null);
 
@@ -121,7 +123,7 @@ export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false
     <>
       <PageHeader title="Saved leads">Your shortlist appears immediately. Live Google details load for the first 10 listings; load more when you need them.</PageHeader>
 
-      <input className="field mb-5 max-w-sm" type="search" aria-label="Filter saved leads" placeholder="Filter by CRM details or Place ID" value={query} onChange={(e) => { setQuery(e.target.value); setOffset(0); setSelected(new Set()); }} />
+      <input className="field mb-5 max-w-sm" type="search" aria-label="Filter saved leads" placeholder="Filter by CRM details or Place ID" value={query} onChange={(e) => { setQuery(e.target.value); setOffset(0); setSelected(new Set()); setAllMatching(false); }} />
 
       {state.error && (
         <div role="alert" className="mb-6 flex items-start gap-3 rounded-xl border border-accent/40 bg-accent/5 px-4 py-3.5 text-sm">
@@ -142,13 +144,22 @@ export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false
         </div>
       )}
 
+      <BulkImportToolbar payload={{ source: 'saved', place_ids: [...selected], all_matching: allMatching, q: debouncedQuery }}
+            selectedCount={selected.size} matchingCount={data.total} allMatching={allMatching}
+            onSelectAllMatching={() => setAllMatching((value) => !value)}
+            onClear={() => { setSelected(new Set()); setAllMatching(false); }} notify={notify}
+            onDone={(result) => {
+              const companies = new Map(result.items.filter((item) => item.company_id).map((item) => [item.id, item.company_id]));
+              setData((current) => ({ ...current, items: current.items.map((item) => companies.has(item.place_id) ? { ...item, company_id: companies.get(item.place_id) } : item) }));
+              setSelected(new Set()); setAllMatching(false);
+            }} />
       {(data.total > 0 || state.loading) ? (
         <>
           <LeadTable
             rows={rows}
             loading={state.loading}
             selected={selected}
-            setSelected={setSelected}
+            setSelected={(next) => { setAllMatching(false); setSelected(next); }}
             onAddToCRM={openOrSaveCRM}
             onNotes={saveNote}
             footer={<>Business data provided by <span translate="no" className="whitespace-nowrap font-normal">Google Maps</span>. Search, filter and sort apply to the leads on this page.</>}
@@ -172,11 +183,11 @@ export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false
             <span>{from}–{to} of {data.total}</span>
             <div className="flex items-center gap-2">
               <label htmlFor="size" className="sr-only">Leads per page</label>
-              <select id="size" className="field h-9 w-auto" value={size} disabled={state.loading} onChange={(e) => { setSize(Number(e.target.value)); setOffset(0); setSelected(new Set()); }}>
+              <select id="size" className="field h-9 w-auto" value={size} disabled={state.loading} onChange={(e) => { setSize(Number(e.target.value)); setOffset(0); }}>
                 {[25, 50, 100].map((n) => <option key={n} value={n}>{n} per page</option>)}
               </select>
-              <button className="btn h-9 px-2.5" aria-label="Previous page" disabled={offset === 0 || state.loading} onClick={() => { setOffset(Math.max(0, offset - size)); setSelected(new Set()); }}><ChevronLeft size={16} /></button>
-              <button className="btn h-9 px-2.5" aria-label="Next page" disabled={offset + size >= data.total || state.loading} onClick={() => { setOffset(offset + size); setSelected(new Set()); }}><ChevronRight size={16} /></button>
+              <button className="btn h-9 px-2.5" aria-label="Previous page" disabled={offset === 0 || state.loading} onClick={() => setOffset(Math.max(0, offset - size))}><ChevronLeft size={16} /></button>
+              <button className="btn h-9 px-2.5" aria-label="Next page" disabled={offset + size >= data.total || state.loading} onClick={() => setOffset(offset + size)}><ChevronRight size={16} /></button>
             </div>
           </div>
         </>

@@ -38,13 +38,15 @@ from app.export import COLUMNS, to_csv, to_xlsx  # noqa: E402
 from app.business_details import EnrichmentResult, apply_authorized_enrichment, resolve_business_details  # noqa: E402
 from app.db import SessionLocal, get_db  # noqa: E402
 from app.main import app  # noqa: E402
-from app.models import AccountProfile, Activity, AutomationSettings, BusinessSettings, BulkCampaign, BulkCandidate, Company, Contact, CRMTask, CRMUser, Deal, DiscoveredProspect, DiscoveryCampaign, DiscoveryRun, EmailMessage, GmailConnection, ImportDataset, ImportedBusiness, Lead, WhatsAppIntegration, WhatsAppMessage, WhatsAppWebhookEvent  # noqa: E402
+from app.models import AccountProfile, Activity, AutoPilotCampaign, AutoPilotRun, AutoPilotSettings, AutomationSettings, BusinessSettings, BulkCampaign, BulkCandidate, Company, Contact, CRMImportJob, CRMTask, CRMUser, Deal, DiscoveredProspect, DiscoveryCampaign, DiscoveryRun, EmailMessage, GmailConnection, ImportDataset, ImportedBusiness, Lead, QualifiedLead, WhatsAppIntegration, WhatsAppMessage, WhatsAppWebhookEvent  # noqa: E402
 from app.places import CENTER_MASK, DETAILS_MASK, SEARCH_MASK, PlacesClient, maps_link, normalize  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app import communications  # noqa: E402
 from app import whatsapp  # noqa: E402
 from app import bulk  # noqa: E402
 from app import overture  # noqa: E402
+from app import autopilot  # noqa: E402
+from app import crm_import  # noqa: E402
 from cryptography.fernet import Fernet  # noqa: E402
 import hashlib  # noqa: E402
 import hmac  # noqa: E402
@@ -124,7 +126,7 @@ def clean_state(client):
     urls.clear()
     client.cookies.clear()
     with SessionLocal() as db:
-        for model in (WhatsAppWebhookEvent, WhatsAppMessage, BulkCandidate, BulkCampaign, ImportedBusiness, DiscoveredProspect, DiscoveryRun, DiscoveryCampaign, AutomationSettings, EmailMessage, GmailConnection, WhatsAppIntegration, Activity, CRMTask, Deal, Contact, Company, ImportDataset, CRMUser, AccountProfile, BusinessSettings):
+        for model in (WhatsAppWebhookEvent, WhatsAppMessage, CRMImportJob, QualifiedLead, AutoPilotRun, AutoPilotCampaign, AutoPilotSettings, BulkCandidate, BulkCampaign, ImportedBusiness, DiscoveredProspect, DiscoveryRun, DiscoveryCampaign, AutomationSettings, EmailMessage, GmailConnection, WhatsAppIntegration, Activity, CRMTask, Deal, Contact, Company, ImportDataset, CRMUser, AccountProfile, BusinessSettings):
             db.execute(delete(model))
         db.execute(delete(Lead))
         db.commit()
@@ -151,6 +153,90 @@ def test_auth_required(client):
     assert response.headers["cache-control"] == "no-store"
     assert client.post("/api/auth/logout").json() == {"signed_out": True}
     assert client.get("/api/status").status_code == 401
+
+
+def test_shared_crm_import_place_ids_and_saved_all_matching(logged_in):
+    ids = [f"bulk-place-{index}" for index in range(100)]
+    payload = {"source": "places", "place_ids": ids}
+    preview = logged_in.post("/api/crm/leads/bulk-import/preview", json=payload)
+    assert preview.status_code == 200 and preview.json()["new"] == 100
+    result = logged_in.post("/api/crm/leads/bulk-import", json={**payload, "selection_digest": preview.json()["selection_digest"]})
+    assert result.status_code == 200, result.text
+    assert result.json()["created"] == 100 and result.json()["errors"] == 0
+    assert logged_in.post("/api/crm/leads/bulk-import", json=payload).json()["existing"] == 100
+    with SessionLocal() as db:
+        companies = list(db.scalars(select(Company).where(Company.place_id.in_(ids))))
+        assert len(companies) == 100 and all(not row.name and not row.phone for row in companies)
+    more = [f"saved-place-{index}" for index in range(120)]
+    assert logged_in.post("/api/leads", json={"place_ids": more}).status_code == 200
+    saved = {"source": "saved", "all_matching": True, "q": "saved-place"}
+    selected = logged_in.post("/api/crm/leads/bulk-import/preview", json=saved).json()
+    assert selected["total"] == 120 and selected["new"] == 120
+    assert logged_in.post("/api/leads", json={"place_ids": ["saved-place-new"]}).status_code == 200
+    stale = logged_in.post("/api/crm/leads/bulk-import", json={**saved, "selection_digest": selected["selection_digest"]})
+    assert stale.status_code == 409
+    imported = logged_in.post("/api/crm/leads/bulk-import", json=saved)
+    assert imported.status_code == 200 and imported.json()["created"] == 121
+    first = logged_in.get("/api/leads?limit=100&offset=0&q=saved-place").json()
+    second = logged_in.get("/api/leads?limit=100&offset=100&q=saved-place").json()
+    assert all(row["company_id"] for row in first["items"] + second["items"])
+
+
+def test_shared_crm_import_bulk_all_filtered_and_idempotent(logged_in):
+    with SessionLocal() as db:
+        dataset = ImportDataset(provider="authorized_import", name="Fixture", source_label="Independent fixture", imported_by="admin",
+                                rights_statement="Owned independently for CRM testing", storage_permitted=True, export_permitted=True,
+                                outreach_permitted=False, records_count=2)
+        db.add(dataset); db.flush()
+        campaign = BulkCampaign(provider="authorized_import", provider_release="", name="Fixture campaign", dataset_id=dataset.id,
+                                owner="admin", filters_json="{}", status="completed", target_count=2)
+        db.add(campaign); db.flush()
+        for index, website in enumerate(("listed", "not_listed"), 1):
+            business = ImportedBusiness(dataset_id=dataset.id, source_row=index, identity_key=f"fixture-{index}",
+                                        name=f"Fixture Business {index}", phone=f"+91990000000{index}", category="Dental clinic",
+                                        country="India", state="Maharashtra", city="Pune", address=f"Road {index}", website_status=website)
+            db.add(business); db.flush()
+            db.add(BulkCandidate(campaign_id=campaign.id, business_id=business.id))
+        campaign_id = campaign.id
+        db.commit()
+    payload = {"source": "bulk", "campaign_id": campaign_id, "all_matching": True, "website_status": "listed"}
+    preview = logged_in.post("/api/crm/leads/bulk-import/preview", json=payload)
+    assert preview.status_code == 200 and preview.json()["total"] == 1
+    saved = logged_in.post("/api/crm/leads/bulk-import", json={**payload, "selection_digest": preview.json()["selection_digest"]})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["created"] == 1
+    assert logged_in.post("/api/crm/leads/bulk-import", json=payload).json()["existing"] == 1
+    company = logged_in.get(f"/api/crm/companies/{saved.json()['items'][0]['company_id']}").json()
+    assert company["name"] == "Fixture Business 1" and company["phone"] == "+919900000001"
+
+
+def test_background_crm_import_250_checkpoint_and_retry_safe(logged_in, monkeypatch):
+    queued = []
+
+    async def enqueue(job_id, cursor):
+        queued.append((job_id, cursor))
+
+    monkeypatch.setattr(crm_import, "_enqueue_import", enqueue)
+    ids = [f"queued-place-{index}" for index in range(250)]
+    for start in (0, 200):
+        assert logged_in.post("/api/leads", json={"place_ids": ids[start:start + 200]}).status_code == 200
+    payload = {"source": "saved", "all_matching": True, "q": "queued-place", "idempotency_key": "import-250-once"}
+    preview = logged_in.post("/api/crm/leads/bulk-import/preview", json=payload).json()
+    assert preview["total"] == 250
+    job = logged_in.post("/api/crm/leads/bulk-import/jobs", json={**payload, "selection_digest": preview["selection_digest"]})
+    assert job.status_code == 201, job.text
+    job_id = job.json()["id"]
+    assert queued == [(job_id, 0)]
+    assert logged_in.post("/api/crm/leads/bulk-import/jobs", json=payload).json()["id"] == job_id
+    for index in range(10):
+        assert crm_import.process_import_job(job_id) is (index < 9)
+        assert logged_in.get(f"/api/crm/leads/bulk-import/jobs/{job_id}").json()["created"] == (index + 1) * 25
+    assert crm_import.process_import_job(job_id) is False  # duplicate delivery
+    finished = logged_in.get(f"/api/crm/leads/bulk-import/jobs/{job_id}/results").json()
+    assert finished["status"] == "completed" and finished["pending"] == 0
+    assert finished["created"] == 250 and len(finished["items"]) == 250
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count(Company.id))) == 250
 
 
 def test_search_paginates_and_dedupes(logged_in):
@@ -875,7 +961,7 @@ def test_upgrade_existing_0003_schema_with_saved_leads(tmp_path, monkeypatch):
         conn.exec_driver_sql("INSERT INTO leads (place_id, notes, created_at, updated_at) VALUES (?, ?, ?, ?)", ("old-place", "preserve note", now, now))
     command.upgrade(cfg, "head")
     with engine.connect() as conn:
-        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0013"
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0014"
         assert conn.exec_driver_sql("SELECT place_id, notes FROM leads").one() == ("old-place", "preserve note")
         assert conn.exec_driver_sql("SELECT count(*) FROM leads WHERE company_id IS NOT NULL").scalar_one() == 1
         assert conn.exec_driver_sql("SELECT count(*) FROM crm_companies WHERE place_id = 'old-place'").scalar_one() == 1
@@ -1274,6 +1360,65 @@ def test_overture_no_upload_campaign_checkpoint_export_and_crm(logged_in, monkey
     with SessionLocal() as db:
         assert db.scalar(select(func.count()).select_from(ImportedBusiness)) == 1
         assert db.scalar(select(Company).where(Company.id == company_id)).source_metadata
+
+
+def test_autopilot_scheduled_overture_qualification_import_and_drafts(logged_in, monkeypatch):
+    """Cloud worker stages run without Google scraping or sending messages."""
+    from shapely.geometry import box
+
+    queued = []
+
+    async def enqueue(campaign_id):
+        queued.append(campaign_id)
+
+    def boundary(iso3, level, name="", within=None):
+        assert iso3 == "IND" and level == "ADM1" and name == "Maharashtra"
+        return box(72, 15, 75, 18), {}, {"boundarySource": "geoBoundaries test", "boundaryLicense": "CC BY"}
+
+    def scan(release, tile, geometry, filters, remaining):
+        assert release == "2026-11-18.0" and remaining == 100
+        return [{"external_id": "autopilot-dental-1", "name": "Real Dental Example", "phone": "+919876543210",
+                 "email": "info@dental.example", "website": "", "website_status": "not_listed",
+                 "category": "dental_clinic", "city": "Pune", "state": "Maharashtra", "country": "India",
+                 "district": "", "address": "12 Main Road", "operating_status": "unknown",
+                 "source_metadata": json.dumps({"release": release, "sources": [{"dataset": "fixture"}]})}], 1
+
+    monkeypatch.setattr(overture, "_enqueue", enqueue)
+    monkeypatch.setattr(overture, "_boundary", boundary)
+    monkeypatch.setattr(overture, "_release", lambda: "2026-11-18.0")
+    monkeypatch.setattr(autopilot, "_release", lambda: "2026-11-18.0")
+    monkeypatch.setattr(overture, "_scan", scan)
+    payload = {"name": "Dental outreach", "targets": [{"country": "India", "state": "Maharashtra", "scope": "state",
+               "category": "Dental Clinic", "target_count": 100, "max_tiles": 1}], "frequency": "daily",
+               "service_name": "Dental Website Development", "auto_import": "high", "daily_import_cap": 2,
+               "approved_budget": True}
+    created = logged_in.post("/api/crm/autopilot/campaigns", json=payload)
+    assert created.status_code == 201, created.text
+    assert created.json()["enabled"] is False
+    campaign_id = created.json()["id"]
+    assert logged_in.patch(f"/api/crm/autopilot/campaigns/{campaign_id}/state", json={"enabled": True}).status_code == 200
+    started = logged_in.post(f"/api/crm/autopilot/campaigns/{campaign_id}/run")
+    assert started.status_code == 200, started.text
+    bulk_id = started.json()["bulk_campaign_id"]
+    assert queued == [bulk_id]
+    assert overture.process_batch(bulk_id) is False
+    assert autopilot.qualify_batch(bulk_id) is False
+    queue = logged_in.get("/api/crm/autopilot/qualified").json()
+    assert queue["total"] == 1
+    lead = queue["items"][0]
+    assert lead["score"] >= 80 and lead["priority"] == "High Priority"
+    assert lead["company_id"] and lead["auto_imported"] is True
+    assert "Real Dental Example" in lead["email_subject"] and "Real Dental Example" in lead["email_body"]
+    assert sum(reason["points"] for reason in lead["reasons"]) == lead["score"]
+    assert logged_in.get("/api/crm/autopilot/runs").json()[0]["status"] == "completed"
+    assert logged_in.get("/api/crm/autopilot/dashboard").json()["proposals_prepared"] == 1
+    assert logged_in.post(f"/api/crm/autopilot/qualified/{lead['id']}/send-email").status_code == 422  # no consent
+    again = logged_in.post(f"/api/crm/autopilot/campaigns/{campaign_id}/run")
+    assert again.status_code == 200
+    assert len(queued) == 2
+    assert overture.process_batch(again.json()["bulk_campaign_id"]) is False
+    assert autopilot.qualify_batch(again.json()["bulk_campaign_id"]) is False
+    assert logged_in.get("/api/crm/autopilot/qualified").json()["total"] == 1  # stable identity
 
 
 def test_overture_scope_normalization_and_country_tile_budget(logged_in, monkeypatch):

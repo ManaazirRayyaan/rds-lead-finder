@@ -22,4 +22,4 @@ dependencies = [
 
 [[tool.vercel.subscribers]]
 entrypoint = "app.bulk_worker"
-topics = ["rds-bulk-discovery"]
+topics = ["rds-bulk-discovery", "rds-crm-import"]

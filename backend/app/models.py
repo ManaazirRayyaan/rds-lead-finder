@@ -419,3 +419,88 @@ class BulkCandidate(Base):
     campaign_id: Mapped[int] = mapped_column(ForeignKey("crm_bulk_campaigns.id"), index=True)
     business_id: Mapped[int] = mapped_column(ForeignKey("crm_imported_businesses.id"), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class AutoPilotSettings(Base):
+    __tablename__ = "crm_autopilot_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    weights_json: Mapped[str] = mapped_column(Text, default='{"website":25,"contact":25,"industry":25,"geography":10,"quality":15}')
+
+
+class AutoPilotCampaign(Base):
+    __tablename__ = "crm_autopilot_campaigns"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(150))
+    config_json: Mapped[str] = mapped_column(Text)
+    created_by: Mapped[str] = mapped_column(String(100))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    frequency_days: Mapped[int] = mapped_column(Integer, default=1)
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_release: Mapped[str] = mapped_column(String(50), default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class AutoPilotRun(Base):
+    __tablename__ = "crm_autopilot_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    campaign_id: Mapped[int] = mapped_column(ForeignKey("crm_autopilot_campaigns.id"), index=True)
+    bulk_campaign_id: Mapped[int | None] = mapped_column(ForeignKey("crm_bulk_campaigns.id"), unique=True, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="starting", index=True)
+    cursor_id: Mapped[int] = mapped_column(Integer, default=0)
+    discovered: Mapped[int] = mapped_column(Integer, default=0)
+    scored: Mapped[int] = mapped_column(Integer, default=0)
+    high: Mapped[int] = mapped_column(Integer, default=0)
+    medium: Mapped[int] = mapped_column(Integer, default=0)
+    imported: Mapped[int] = mapped_column(Integer, default=0)
+    drafts: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str] = mapped_column(Text, default="")
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class QualifiedLead(Base):
+    __tablename__ = "crm_qualified_leads"
+    __table_args__ = (UniqueConstraint("campaign_id", "business_id", name="uq_qualified_campaign_business"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    campaign_id: Mapped[int] = mapped_column(ForeignKey("crm_autopilot_campaigns.id"), index=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("crm_autopilot_runs.id"), index=True)
+    business_id: Mapped[int] = mapped_column(ForeignKey("crm_imported_businesses.id"), index=True)
+    company_id: Mapped[int | None] = mapped_column(ForeignKey("crm_companies.id"), nullable=True)
+    auto_imported: Mapped[bool] = mapped_column(Boolean, default=False)
+    score: Mapped[int] = mapped_column(Integer)
+    priority: Mapped[str] = mapped_column(String(30))
+    reasons_json: Mapped[str] = mapped_column(Text)
+    service_name: Mapped[str] = mapped_column(String(150), default="Website Development")
+    email_subject: Mapped[str] = mapped_column(String(255), default="")
+    email_body: Mapped[str] = mapped_column(Text, default="")
+    whatsapp_body: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(30), default="review", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class CRMImportJob(Base):
+    __tablename__ = "crm_import_jobs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    idempotency_key: Mapped[str] = mapped_column(String(100), unique=True)
+    owner: Mapped[str] = mapped_column(String(100), index=True)
+    source: Mapped[str] = mapped_column(String(20))
+    campaign_id: Mapped[int | None] = mapped_column(ForeignKey("crm_bulk_campaigns.id"), nullable=True)
+    ids_json: Mapped[str] = mapped_column(Text)
+    failed_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    cursor: Mapped[int] = mapped_column(Integer, default=0)
+    total: Mapped[int] = mapped_column(Integer)
+    created: Mapped[int] = mapped_column(Integer, default=0)
+    existing: Mapped[int] = mapped_column(Integer, default=0)
+    errors: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(20), default="queued", index=True)
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)

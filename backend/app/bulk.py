@@ -517,6 +517,10 @@ class SaveBusinesses(BaseModel):
 
 @router.post("/campaigns/{campaign_id}/save")
 def save_businesses(campaign_id: int, body: SaveBusinesses, user: dict = Depends(actor), db: Session = Depends(get_db)):
+    return _save_businesses(campaign_id, body, user, db)
+
+
+def _save_businesses(campaign_id: int, body: SaveBusinesses, user: dict, db: Session, *, commit: bool = True):
     _allow(user, {"owner", "sales_manager", "sales_executive"})
     _visible_campaign(db, campaign_id, user)
     selected = set(body.ids)
@@ -581,7 +585,10 @@ def save_businesses(campaign_id: int, body: SaveBusinesses, user: dict = Depends
         result.append({"id": business.id, "status": "created", "company_id": company.id})
     for missing in selected - {business.id for business, _ in rows}:
         result.append({"id": missing, "status": "error", "detail": "Not found in this campaign."})
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return {"items": result, "created": sum(item["status"] == "created" for item in result),
             "existing": sum(item["status"] == "existing" for item in result),
             "errors": sum(item["status"] == "error" for item in result)}

@@ -3,6 +3,7 @@ import { AlertCircle, BookmarkPlus, ChevronDown, Loader2, MapPinned, Plus, Searc
 import LeadTable from '../components/LeadTable';
 import ExportMenu from '../components/ExportMenu';
 import PageHeader from '../components/PageHeader';
+import BulkImportToolbar from '../components/BulkImportToolbar';
 import { activeFilterLabels, DEFAULT_SEARCH_PARAMS, normalizeSearchParams, resetAdvancedFilters, validateSearchFilters } from '../searchFilters';
 
 const RADII = [['', 'Whole area'], ['1000', '1 km'], ['2000', '2 km'], ['5000', '5 km'], ['10000', '10 km'], ['25000', '25 km']];
@@ -128,6 +129,14 @@ export default function Search({ search, setSearch, runSearch, clearSearch, save
       )}
 
       {search.done && <div className="mb-6 space-y-2" aria-live="polite"><p className="text-sm font-medium">{search.results.length} matching business{search.results.length === 1 ? '' : 'es'} from {examined} distinct Google candidate{examined === 1 ? '' : 's'} examined across {search.pagesFetched} page{search.pagesFetched === 1 ? '' : 's'}.</p><div className="flex flex-wrap gap-2" aria-label="Active filters">{activeFilterLabels(search.params).map((label) => <span key={label} className="rounded-full border border-line bg-surface px-3 py-1 text-xs text-muted">{label}</span>)}</div><p className="text-xs text-muted">Google Text Search returns a limited candidate set, not a complete census of businesses in this area. Filtering may leave fewer results than the page size.</p></div>}
+
+      <BulkImportToolbar payload={{ source: 'places', place_ids: selectedIds }} selectedCount={selectedIds.length}
+        onClear={() => setSelected(new Set())} notify={notify} onDone={(result) => {
+          const companies = new Map(result.items.filter((item) => item.company_id).map((item) => [item.id, item.company_id]));
+          setSearch((current) => ({ ...current, selected: new Set(), results: current.results.map((item) => companies.has(item.place_id) ? { ...item, company_id: companies.get(item.place_id) } : item) }));
+        }}>
+        <ExportMenu notify={notify} scopes={[{ label: 'Selected results', scope: 'selected', count: selectedIds.length, place_ids: selectedIds, labelHint: `${search.params.location}_${search.params.category}_Selected` }]} />
+      </BulkImportToolbar>
 
       {(search.loading || search.done) && (
         <LeadTable
