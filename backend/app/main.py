@@ -35,6 +35,7 @@ from .automation import router as automation_router
 from .autopilot import router as autopilot_router
 from .bulk import router as bulk_router
 from .crm_import import router as crm_import_router
+from .crm_workspace import router as crm_workspace_router
 from .overture import router as overture_router
 from .db import SessionLocal, get_db
 from .models import Company, Lead
@@ -122,6 +123,7 @@ def health(db: Session = Depends(get_db)):
         db.execute(text("SELECT 1 FROM crm_import_datasets LIMIT 1"))
         db.execute(text("SELECT 1 FROM crm_autopilot_campaigns LIMIT 1"))
         db.execute(text("SELECT 1 FROM crm_import_jobs LIMIT 1"))
+        db.execute(text("SELECT 1 FROM crm_engagements LIMIT 1"))
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=503, detail="Database is unavailable or CRM migrations are pending.") from exc
     return {"status": "ok"}
@@ -365,6 +367,7 @@ app.include_router(api)
 app.include_router(bulk_router)
 app.include_router(overture_router)
 app.include_router(crm_router)
+app.include_router(crm_workspace_router)
 app.include_router(crm_import_router)
 app.include_router(communications_router)
 app.include_router(account_router)

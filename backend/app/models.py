@@ -103,6 +103,9 @@ class Company(Base):
     source_metadata: Mapped[str] = mapped_column(Text, default="", server_default="")
     assigned_to: Mapped[str] = mapped_column(String(100), default="")
     stage: Mapped[str] = mapped_column(String(50), default="New Lead")
+    sales_status: Mapped[str] = mapped_column(String(40), default="New", server_default="New", nullable=False)
+    sales_status_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    archived: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     tags: Mapped[str] = mapped_column(Text, default="")
     notes: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
@@ -160,6 +163,12 @@ class Deal(Base):
     probability: Mapped[int] = mapped_column(Integer, default=0)
     priority: Mapped[str] = mapped_column(String(20), default="normal")
     service: Mapped[str] = mapped_column(String(150), default="")
+    project_scope: Mapped[str] = mapped_column(Text, default="", server_default="")
+    agreed_value: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)
+    project_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expected_delivery: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    related_proposal: Mapped[str] = mapped_column(String(500), default="", server_default="")
+    related_quotation: Mapped[str] = mapped_column(String(500), default="", server_default="")
     assigned_to: Mapped[str] = mapped_column(String(100), default="")
     expected_close: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     next_action: Mapped[str] = mapped_column(Text, default="")
@@ -197,6 +206,32 @@ class Activity(Base):
     contact_id: Mapped[int | None] = mapped_column(ForeignKey("crm_contacts.id"), nullable=True)
     deal_id: Mapped[int | None] = mapped_column(ForeignKey("crm_deals.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class Engagement(Base):
+    """Append-only, user-confirmed outreach and conversation history."""
+
+    __tablename__ = "crm_engagements"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey("crm_companies.id"), index=True)
+    contact_id: Mapped[int | None] = mapped_column(ForeignKey("crm_contacts.id"), nullable=True, index=True)
+    action: Mapped[str] = mapped_column(String(40), index=True)
+    channel: Mapped[str] = mapped_column(String(30), default="")
+    source: Mapped[str] = mapped_column(String(20), default="manual")
+    status: Mapped[str] = mapped_column(String(30), default="confirmed")
+    actor: Mapped[str] = mapped_column(String(100))
+    phone: Mapped[str] = mapped_column(String(100), default="")
+    summary: Mapped[str] = mapped_column(String(500), default="")
+    message_text: Mapped[str] = mapped_column(Text, default="")
+    outcome: Mapped[str] = mapped_column(String(50), default="")
+    notes: Mapped[str] = mapped_column(Text, default="")
+    next_action: Mapped[str] = mapped_column(String(500), default="")
+    reason: Mapped[str] = mapped_column(String(500), default="")
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    follow_up_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    idempotency_key: Mapped[str | None] = mapped_column(String(100), unique=True, nullable=True)
 
 
 class EmailTemplate(Base):
@@ -271,6 +306,7 @@ class WhatsAppMessage(Base):
     direction: Mapped[str] = mapped_column(String(10))
     message_type: Mapped[str] = mapped_column(String(30), default="text")
     template_name: Mapped[str] = mapped_column(String(150), default="")
+    purpose: Mapped[str] = mapped_column(String(30), default="general", server_default="general")
     body: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String(30), default="received")
     classification: Mapped[str] = mapped_column(String(40), default="unclear")

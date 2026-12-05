@@ -38,7 +38,7 @@ from app.export import COLUMNS, to_csv, to_xlsx  # noqa: E402
 from app.business_details import EnrichmentResult, apply_authorized_enrichment, resolve_business_details  # noqa: E402
 from app.db import SessionLocal, get_db  # noqa: E402
 from app.main import app  # noqa: E402
-from app.models import AccountProfile, Activity, AutoPilotCampaign, AutoPilotRun, AutoPilotSettings, AutomationSettings, BusinessSettings, BulkCampaign, BulkCandidate, Company, Contact, CRMImportJob, CRMTask, CRMUser, Deal, DiscoveredProspect, DiscoveryCampaign, DiscoveryRun, EmailMessage, GmailConnection, ImportDataset, ImportedBusiness, Lead, QualifiedLead, WhatsAppIntegration, WhatsAppMessage, WhatsAppWebhookEvent  # noqa: E402
+from app.models import AccountProfile, Activity, AutoPilotCampaign, AutoPilotRun, AutoPilotSettings, AutomationSettings, BusinessSettings, BulkCampaign, BulkCandidate, Company, Contact, CRMImportJob, CRMTask, CRMUser, Deal, DiscoveredProspect, DiscoveryCampaign, DiscoveryRun, EmailMessage, Engagement, GmailConnection, ImportDataset, ImportedBusiness, Lead, QualifiedLead, WhatsAppIntegration, WhatsAppMessage, WhatsAppWebhookEvent  # noqa: E402
 from app.places import CENTER_MASK, DETAILS_MASK, SEARCH_MASK, PlacesClient, maps_link, normalize  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app import communications  # noqa: E402
@@ -126,7 +126,7 @@ def clean_state(client):
     urls.clear()
     client.cookies.clear()
     with SessionLocal() as db:
-        for model in (WhatsAppWebhookEvent, WhatsAppMessage, CRMImportJob, QualifiedLead, AutoPilotRun, AutoPilotCampaign, AutoPilotSettings, BulkCandidate, BulkCampaign, ImportedBusiness, DiscoveredProspect, DiscoveryRun, DiscoveryCampaign, AutomationSettings, EmailMessage, GmailConnection, WhatsAppIntegration, Activity, CRMTask, Deal, Contact, Company, ImportDataset, CRMUser, AccountProfile, BusinessSettings):
+        for model in (WhatsAppWebhookEvent, WhatsAppMessage, CRMImportJob, QualifiedLead, AutoPilotRun, AutoPilotCampaign, AutoPilotSettings, BulkCandidate, BulkCampaign, ImportedBusiness, DiscoveredProspect, DiscoveryRun, DiscoveryCampaign, AutomationSettings, EmailMessage, GmailConnection, WhatsAppIntegration, Activity, Engagement, CRMTask, Deal, Contact, Company, ImportDataset, CRMUser, AccountProfile, BusinessSettings):
             db.execute(delete(model))
         db.execute(delete(Lead))
         db.commit()
@@ -976,7 +976,7 @@ def test_upgrade_existing_0003_schema_with_saved_leads(tmp_path, monkeypatch):
         conn.exec_driver_sql("INSERT INTO leads (place_id, notes, created_at, updated_at) VALUES (?, ?, ?, ?)", ("old-place", "preserve note", now, now))
     command.upgrade(cfg, "head")
     with engine.connect() as conn:
-        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0014"
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0015"
         assert conn.exec_driver_sql("SELECT place_id, notes FROM leads").one() == ("old-place", "preserve note")
         assert conn.exec_driver_sql("SELECT count(*) FROM leads WHERE company_id IS NOT NULL").scalar_one() == 1
         assert conn.exec_driver_sql("SELECT count(*) FROM crm_companies WHERE place_id = 'old-place'").scalar_one() == 1
@@ -1503,3 +1503,122 @@ def test_overture_live_maharashtra_100_no_upload_export_crm(logged_in, monkeypat
     saved = logged_in.post(f"/api/bulk/campaigns/{campaign_id}/save", json={"ids": [rows[0]["id"]]})
     assert saved.status_code == 200 and saved.json()["created"] == 1
     assert logged_in.get(f"/api/crm/companies/{saved.json()['items'][0]['company_id']}").json()["name"]
+
+
+def test_contact_workspace_manual_history_filters_and_conversion(logged_in):
+    with SessionLocal() as db:
+        company = Company(name="KK Salons", category="Salon", city="Bengaluru", phone="+911234567890",
+                          contact_data_source="Owner-provided directory", profile_data_source="Owner-provided directory",
+                          assigned_to="admin", source="manual")
+        db.add(company)
+        db.flush()
+        person = Contact(company_id=company.id, first_name="Kiran", last_name="K", phone="+919999888877",
+                         assigned_to="admin")
+        db.add(person)
+        db.commit()
+        company_id, contact_id = company.id, person.id
+    page = logged_in.get("/api/crm/workspace?limit=5")
+    assert page.status_code == 200, page.text
+    row = page.json()["items"][0]
+    assert row["name"] == "KK Salons" and row["contact_name"] == "Kiran K"
+    assert row["phone_display"] == "+919999888877" and not row["proposal_sent"] and not row["called"]
+    proposal = {"company_id": company_id, "contact_id": contact_id, "action": "whatsapp_proposal",
+                "channel": "WhatsApp", "summary": "Sent approved proposal outside CRM",
+                "message_text": "Website proposal", "idempotency_key": "proposal-test-request-001"}
+    sent = logged_in.post("/api/crm/engagements", json=proposal)
+    assert sent.status_code == 201, sent.text
+    assert logged_in.post("/api/crm/engagements", json=proposal).json()["id"] == sent.json()["id"]
+    after = logged_in.get("/api/crm/workspace?proposal_sent=true").json()
+    assert after["total"] == 1 and after["items"][0]["proposal_source"] == "manual"
+    rejected = logged_in.post("/api/crm/engagements", json={**proposal, "status": "withdrawn",
+        "idempotency_key": "proposal-test-request-002"})
+    assert rejected.status_code == 422
+    corrected = logged_in.post("/api/crm/engagements", json={**proposal, "status": "withdrawn",
+        "reason": "Marked the wrong business", "idempotency_key": "proposal-test-request-003"})
+    assert corrected.status_code == 201 and not logged_in.get("/api/crm/workspace").json()["items"][0]["proposal_sent"]
+    history = logged_in.get(f"/api/crm/engagements?company_id={company_id}").json()
+    assert [item["status"] for item in history] == ["withdrawn", "confirmed"]
+    call = logged_in.post("/api/crm/engagements", json={"company_id": company_id, "contact_id": contact_id,
+        "action": "phone_call", "channel": "Phone Call", "outcome": "Interested", "notes": "Asked for a quote",
+        "follow_up_at": "2030-01-02T09:00:00Z", "idempotency_key": "call-test-request-0001"})
+    assert call.status_code == 201, call.text
+    assert logged_in.get("/api/crm/workspace?called=true").json()["total"] == 1
+    assert logged_in.get("/api/crm/workspace").json()["items"][0]["next_follow_up_at"]
+    conversation = logged_in.post("/api/crm/engagements", json={"company_id": company_id, "contact_id": contact_id,
+        "action": "conversation", "channel": "Phone Call", "summary": "Discussed website scope",
+        "idempotency_key": "conversation-test-001"})
+    assert conversation.status_code == 201
+    assert logged_in.patch(f"/api/crm/workspace/{company_id}/status", json={"sales_status": "Interested"}).status_code == 200
+    assert logged_in.patch(f"/api/crm/workspace/{company_id}/status", json={"sales_status": "Project Finalized"}).status_code == 422
+    stages = logged_in.get("/api/crm/stages").json()
+    won = next(stage for stage in stages if stage["kind"] == "won")
+    body = {"contact_id": contact_id, "stage_id": won["id"], "title": "KK Salons website",
+            "service": "Website development", "project_scope": "Five pages and booking",
+            "estimated_value": 90000, "agreed_value": 85000, "currency": "INR"}
+    assert logged_in.post(f"/api/crm/workspace/{company_id}/convert", json=body).status_code == 422
+    created = logged_in.post(f"/api/crm/workspace/{company_id}/convert",
+                             json={**body, "finalization_confirmed": True})
+    assert created.status_code == 200, created.text
+    deal = created.json()
+    assert deal["company_id"] == company_id and deal["contact_id"] == contact_id and deal["agreed_value"] == 85000
+    assert logged_in.get("/api/crm/workspace?finalized=true&deal_created=true").json()["total"] == 1
+    assert len(logged_in.get("/api/crm/deals").json()) == 1
+    assert logged_in.get("/api/crm/workspace").json()["total"] == 1
+    assert logged_in.post(f"/api/crm/workspace/{company_id}/convert",
+                          json={**body, "finalization_confirmed": True}).status_code == 409
+    updated = logged_in.post(f"/api/crm/workspace/{company_id}/convert",
+                            json={**body, "existing_deal_id": deal["id"], "finalization_confirmed": True,
+                                  "agreed_value": 80000})
+    assert updated.status_code == 200 and updated.json()["id"] == deal["id"]
+    assert len(logged_in.get("/api/crm/deals").json()) == 1
+    another = logged_in.post(f"/api/crm/workspace/{company_id}/convert",
+        json={**body, "stage_id": next(stage["id"] for stage in stages if stage["name"] == "Interested"),
+              "title": "KK Salons SEO", "create_another": True})
+    assert another.status_code == 200 and another.json()["id"] != deal["id"]
+    assert len(logged_in.get("/api/crm/deals").json()) == 2
+    assert any(a["action"] == "deal.updated_from_contacts" for a in logged_in.get(f"/api/crm/activities?company_id={company_id}").json())
+
+
+def test_contact_workspace_provider_proposal_and_bulk_actions(logged_in):
+    with SessionLocal() as db:
+        rows = [Company(name=f"Prospect {n}", assigned_to="admin", source="manual") for n in range(3)]
+        db.add_all(rows)
+        db.flush()
+        ids = [row.id for row in rows]
+        db.add(WhatsAppMessage(provider_message_id="wamid.proposal-test", company_id=ids[0],
+            phone="+911111111111", direction="outbound", message_type="template",
+            template_name="website_proposal", purpose="proposal", status="submitted"))
+        db.commit()
+    first = logged_in.get("/api/crm/workspace?proposal_sent=true&limit=2").json()
+    assert first["total"] == 1 and first["items"][0]["proposal_source"] == "provider"
+    assert first["items"][0]["provider_message_id"] == "wamid.proposal-test"
+    bulk = logged_in.post("/api/crm/workspace/bulk", json={"company_ids": ids, "action": "status", "value": "Follow-up Required"})
+    assert bulk.status_code == 200 and bulk.json()["updated"] == 3
+    assert logged_in.get("/api/crm/workspace?sales_status=Follow-up%20Required&limit=2").json()["total"] == 3
+    assert logged_in.post("/api/crm/workspace/bulk", json={"company_ids": ids[:2], "action": "tags", "value": "priority, salon"}).status_code == 200
+    assert logged_in.post("/api/crm/workspace/bulk", json={"company_ids": ids[:1], "action": "archive"}).status_code == 200
+    assert logged_in.get("/api/crm/workspace").json()["total"] == 2
+    assert logged_in.get("/api/crm/workspace?include_archived=true").json()["total"] == 3
+
+
+def test_contact_workspace_pagination_and_partial_live_details(logged_in):
+    with SessionLocal() as db:
+        rows = [Company(name=f"Page Business {n:02d}", assigned_to="admin", source="manual") for n in range(30)]
+        linked = [Company(place_id=place_id, assigned_to="admin", source="google_maps") for place_id in ("A1", "ERR", "obsolete")]
+        db.add_all(rows + linked)
+        db.commit()
+        linked_ids = [row.id for row in linked]
+    first = logged_in.get("/api/crm/workspace?limit=25&sort=name_asc")
+    second = logged_in.get("/api/crm/workspace?limit=25&offset=25&sort=name_asc")
+    assert first.status_code == 200 and second.status_code == 200
+    assert first.json()["total"] == second.json()["total"] == 33
+    assert len(first.json()["items"]) == 25 and len(second.json()["items"]) == 8
+    assert not ({row["id"] for row in first.json()["items"]} & {row["id"] for row in second.json()["items"]})
+    assert {row["id"] for row in first.json()["items"] + second.json()["items"]} == {row.id for row in rows + linked}
+    result = logged_in.post("/api/crm/workspace/live", json={"company_ids": linked_ids})
+    assert result.status_code == 200, result.text
+    by_id = {item["id"]: item for item in result.json()["items"]}
+    assert by_id[linked_ids[0]]["place"]["name"] and not by_id[linked_ids[0]]["error"]
+    assert by_id[linked_ids[1]]["error_status"] == 502
+    assert by_id[linked_ids[2]]["place"] is None and not by_id[linked_ids[2]]["error"]
+    assert logged_in.post("/api/crm/workspace/live", json={"company_ids": list(range(11))}).status_code == 422

@@ -4,6 +4,7 @@ import { api, store } from '../api';
 import PageHeader from '../components/PageHeader';
 import QuickOutreach from '../components/QuickOutreach';
 import ExportMenu from '../components/ExportMenu';
+import ContactsWorkspace from './ContactsWorkspace';
 
 const TITLES = { companies: 'Companies', contacts: 'Contacts', pipeline: 'Deals & pipeline', tasks: 'Tasks', team: 'Team' };
 const money = (value, currency = 'INR') => new Intl.NumberFormat('en-IN', { style: 'currency', currency, maximumFractionDigits: 0 }).format(Number(value || 0));
@@ -84,10 +85,6 @@ function Empty({ children }) { return <div className="panel px-5 py-12 text-cent
 
 export default function CRM({ section, recordId, notify, role, username }) {
   const [companies, setCompanies] = useState([]);
-  const [contacts, setContacts] = useState([]);
-  const [prospects, setProspects] = useState({ total: 0, items: [] });
-  const [prospectsLiveLoading, setProspectsLiveLoading] = useState(false);
-  const [prospectsLiveError, setProspectsLiveError] = useState('');
   const loadRequest = useRef(0);
   const [deals, setDeals] = useState([]);
   const [stages, setStages] = useState([]);
@@ -98,7 +95,6 @@ export default function CRM({ section, recordId, notify, role, username }) {
   const [error, setError] = useState('');
   const [query, setQuery] = useState('');
   const [selectedCompanyIds, setSelectedCompanyIds] = useState(new Set());
-  const [selectedContactIds, setSelectedContactIds] = useState(new Set());
   const [showForm, setShowForm] = useState(false);
   const [companyForm, setCompanyForm] = useState(initialCompany);
   const [contactForm, setContactForm] = useState(initialContact);
@@ -113,41 +109,20 @@ export default function CRM({ section, recordId, notify, role, username }) {
   const load = useCallback(async () => {
     const requestId = ++loadRequest.current;
     setLoading(true); setError('');
-    setProspectsLiveError('');
-    setProspectsLiveLoading(false);
     try {
       const needsCompanies = ['companies', 'contacts', 'pipeline', 'tasks'].includes(section);
-      const [c, p, d, s, t, prospectsPage, users] = await Promise.all([
+      const [c, d, s, t, users] = await Promise.all([
         needsCompanies ? api('/api/crm/companies') : null,
-        section === 'contacts' ? api('/api/crm/contacts') : null,
         section === 'pipeline' ? api('/api/crm/deals') : null,
         section === 'pipeline' ? api('/api/crm/stages') : null,
         section === 'tasks' ? api('/api/crm/tasks') : null,
-        section === 'contacts' ? api('/api/crm/prospects?limit=25') : null,
         section === 'team' && ['owner', 'sales_manager'].includes(role) ? api('/api/crm/users') : null,
       ]);
       if (requestId !== loadRequest.current) return;
       if (c) setCompanies(c);
-      if (p) setContacts(p);
       if (d) setDeals(d);
       if (s) setStages(s);
       if (t) setTasks(t);
-      if (prospectsPage) {
-        setProspects(prospectsPage);
-        const firstBatch = Math.min(10, prospectsPage.items.length);
-        if (firstBatch && prospectsPage.items.some((item) => item.live_loaded === false)) {
-          setProspectsLiveLoading(true);
-          void api(`/api/crm/prospects?limit=${firstBatch}&include_live=true`).then((livePage) => {
-            if (requestId !== loadRequest.current) return;
-            const byId = new Map(livePage.items.map((item) => [item.id, item]));
-            setProspects((current) => ({ ...current, items: current.items.map((item) => byId.get(item.id) || item) }));
-          }).catch((error) => {
-            if (requestId === loadRequest.current) setProspectsLiveError(error.message);
-          }).finally(() => {
-            if (requestId === loadRequest.current) setProspectsLiveLoading(false);
-          });
-        }
-      }
       if (users) setTeam(users);
     } catch (e) { if (requestId === loadRequest.current) setError(e.message); }
     finally { if (requestId === loadRequest.current) setLoading(false); }
@@ -157,21 +132,7 @@ export default function CRM({ section, recordId, notify, role, username }) {
     void load();
     return () => { ++request.current; };
   }, [load]);
-  const loadMoreProspectDetails = async () => {
-    const nextOffset = prospects.items.findIndex((item) => item.live_loaded === false);
-    if (nextOffset < 0 || prospectsLiveLoading) return;
-    const requestId = loadRequest.current;
-    setProspectsLiveLoading(true);
-    setProspectsLiveError('');
-    try {
-      const next = await api(`/api/crm/prospects?limit=${Math.min(10, prospects.items.length - nextOffset)}&offset=${nextOffset}&include_live=true`);
-      if (requestId !== loadRequest.current) return;
-      const byId = new Map(next.items.map((item) => [item.id, item]));
-      setProspects((current) => ({ ...current, items: current.items.map((item) => byId.get(item.id) || item) }));
-    } catch (error) { if (requestId === loadRequest.current) setProspectsLiveError(error.message); }
-    finally { if (requestId === loadRequest.current) setProspectsLiveLoading(false); }
-  };
-  useEffect(() => { setSelected(null); setShowForm(false); setQuery(''); setSelectedCompanyIds(new Set()); setSelectedContactIds(new Set()); }, [section]);
+  useEffect(() => { setSelected(null); setShowForm(false); setQuery(''); setSelectedCompanyIds(new Set()); }, [section]);
   useEffect(() => {
     if (!recordId || !['companies', 'contacts'].includes(section)) return;
     let active = true;
@@ -265,22 +226,17 @@ export default function CRM({ section, recordId, notify, role, username }) {
   };
 
   const canSalesWrite = ['owner', 'sales_manager', 'sales_executive'].includes(role);
-  const companyName = (id) => companies.find((c) => c.id === id)?.name || prospects.items.find((p) => p.id === id)?.live_place?.name || `Company #${id}`;
+  const companyName = (id) => companies.find((c) => c.id === id)?.name || `Company #${id}`;
   const filteredCompanies = useMemo(() => companies.filter((c) => [c.name, c.city, c.email, c.tags, c.place_id].some((v) => (v || '').toLowerCase().includes(query.toLowerCase()))), [companies, query]);
-  const filteredContacts = useMemo(() => contacts.filter((c) => [c.first_name, c.last_name, c.email, c.phone, companies.find((company) => company.id === c.company_id)?.name].some((v) => (v || '').toLowerCase().includes(query.toLowerCase()))), [contacts, companies, query]);
-  const filteredProspects = useMemo(() => prospects.items.filter((p) => !p.contact_id && [p.name, p.live_place?.name, p.live_place?.phone, p.place_id].some((v) => (v || '').toLowerCase().includes(query.toLowerCase()))), [prospects, query]);
 
   return <>
     <div className="flex flex-wrap items-start justify-between gap-3">
-      <PageHeader title={TITLES[section]}>{section === 'companies' ? 'RDS-owned client records. Linked Google listings are identified by Place ID only.' : section === 'pipeline' ? 'Move opportunities across your sales stages.' : section === 'tasks' ? 'Keep follow-ups and next actions on track.' : section === 'team' ? 'Manage internal access and roles.' : 'People connected to your prospects and clients.'}</PageHeader>
+      <PageHeader title={TITLES[section]}>{section === 'companies' ? 'RDS-owned client records. Linked Google listings are identified by Place ID only.' : section === 'pipeline' ? 'Move opportunities across your sales stages.' : section === 'tasks' ? 'Keep follow-ups and next actions on track.' : section === 'team' ? 'Manage internal access and roles.' : 'Track businesses, conversations, follow-ups, and linked deals in one workspace.'}</PageHeader>
       <div className="flex w-full flex-wrap gap-2 sm:w-auto"><button className="btn" onClick={load} disabled={loading} aria-label="Refresh"><RefreshCw size={16} /></button>
-        {['companies', 'contacts'].includes(section) && canSalesWrite && <ExportMenu notify={notify} scopes={section === 'companies' ? [
+        {section === 'companies' && canSalesWrite && <ExportMenu notify={notify} scopes={[
           { label: 'All filtered companies', scope: 'companies', q: query },
           { label: 'Selected companies', scope: 'companies_selected', count: selectedCompanyIds.size, company_ids: [...selectedCompanyIds] },
           { label: 'All CRM contacts', scope: 'contacts' },
-        ] : [
-          { label: 'All filtered contacts', scope: 'contacts', q: query },
-          { label: 'Selected contacts', scope: 'contacts_selected', count: selectedContactIds.size, contact_ids: [...selectedContactIds] },
         ]} />}
         {((section === 'team' && role === 'owner') || (section === 'tasks' && role === 'project_manager') || (section !== 'team' && canSalesWrite)) && <button className="btn btn-primary" onClick={() => { setSelected(null); setShowForm(!showForm); }}><Plus size={16} /> New {({ companies: 'company', contacts: 'contact', pipeline: 'deal', tasks: 'task', team: 'member' })[section]}</button>}
       </div>
@@ -328,6 +284,7 @@ export default function CRM({ section, recordId, notify, role, username }) {
           <div className="panel p-5"><h3 className="font-semibold">Deals ({selected.deals.length})</h3>{selected.deals.map((d) => <p className="mt-3 text-sm" key={d.id}>{d.title} · {money(d.value, d.currency)}</p>)}</div>
           <div className="panel p-5"><h3 className="font-semibold">Tasks ({selected.tasks.length})</h3>{selected.tasks.map((t) => <p className="mt-3 text-sm" key={t.id}>{t.completed ? '✓ ' : ''}{t.title} <span className="text-muted">{date(t.due_at)}</span></p>)}</div>
           <div className="panel p-5"><h3 className="font-semibold">Activity</h3>{selected.activities.map((a) => <p className="mt-3 text-sm" key={a.id}>{a.action.replace('.', ' ')} · {a.detail} <span className="text-xs text-muted">{date(a.created_at)}</span></p>)}{canSalesWrite && <form className="mt-4 flex gap-2" onSubmit={(e) => addNote(e, { company_id: selected.id })}><input className="field" placeholder="Add an internal note" value={note} onChange={(e) => setNote(e.target.value)} required maxLength={5000} /><button className="btn btn-primary">Add</button></form>}</div>
+          <div className="panel p-5"><h3 className="font-semibold">Manual outreach & conversation history</h3>{selected.engagements?.length ? selected.engagements.map((item) => <p className="mt-3 text-sm" key={item.id}>{item.action.replaceAll('_', ' ')} · {item.status === 'withdrawn' ? 'corrected' : 'manually confirmed'} · {item.summary || item.outcome || item.reason || item.notes} <span className="text-xs text-muted">{date(item.occurred_at)}</span></p>) : <p className="mt-2 text-sm text-muted">No manual engagement yet.</p>}<button className="mt-4 text-sm text-accent underline" onClick={() => { store.set('rds_compose_contact', ''); store.set('rds_compose_company', String(selected.id)); location.hash = 'communications'; }}>View all communications</button></div>
         </div>
       </div> : <>
         <input className="field mb-4 max-w-sm" placeholder="Search companies" aria-label="Search companies" value={query} onChange={(e) => setQuery(e.target.value)} />
@@ -350,15 +307,7 @@ export default function CRM({ section, recordId, notify, role, username }) {
         </div>
         {canSalesWrite && <QuickOutreach key={`contact-${selected.id}`} contact={selected} company={selected.company} livePlace={selected.live_place} notify={notify} canWrite={canSalesWrite} />}
         <div className="grid gap-5 lg:grid-cols-2"><div className="panel p-5"><h3 className="font-semibold">Opportunities</h3>{selected.deals.map((d) => <p className="mt-3 text-sm" key={d.id}>{d.title} · {money(d.value, d.currency)}</p>)}</div><div className="panel p-5"><h3 className="font-semibold">Activity & notes</h3>{selected.activities.map((a) => <p className="mt-3 text-sm" key={a.id}>{a.action.replace('.', ' ')} · {a.detail}</p>)}{canSalesWrite && <form className="mt-4 flex gap-2" onSubmit={(e) => addNote(e, { contact_id: selected.id })}><input className="field" placeholder="Add an internal note" value={note} onChange={(e) => setNote(e.target.value)} required maxLength={5000} /><button className="btn btn-primary">Add</button></form>}</div></div>
-      </div> : <><input className="field mb-4 max-w-sm" placeholder="Search contacts and businesses" aria-label="Search contacts and businesses" value={query} onChange={(e) => setQuery(e.target.value)} />
-      {(filteredContacts.length || filteredProspects.length) ? <div className="panel divide-y divide-line">
-        {filteredContacts.map((c) => <div key={`contact-${c.id}`} className="flex items-center gap-2 px-4 hover:bg-ink/[0.04]"><input type="checkbox" className="h-5 w-5 shrink-0" aria-label={`Select contact ${c.first_name || c.email || c.id}`} checked={selectedContactIds.has(c.id)} onChange={(e) => setSelectedContactIds((current) => { const next = new Set(current); if (e.target.checked) next.add(c.id); else next.delete(c.id); return next; })} /><button className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-3 py-4 text-left text-sm" onClick={() => selectContact(c.id)}><div><p className="font-semibold">{c.contact_type === 'business' ? companyName(c.company_id) : `${c.first_name} ${c.last_name}`}</p><p className="text-muted">{c.contact_type === 'business' ? 'Business contact' : 'Person'} · {c.email || c.phone || 'No direct contact details'} {c.company_id ? `· ${companyName(c.company_id)}` : ''}</p><p className="mt-1 text-xs text-muted">{companies.find((company) => company.id === c.company_id)?.website || 'No website'} · {companies.find((company) => company.id === c.company_id)?.city || 'Location unavailable'} · Last contacted {date(c.last_contacted_at)}</p></div><span className="text-accent">Quick Gmail / WhatsApp →</span></button></div>)}
-        {filteredProspects.map((p) => <button key={`prospect-${p.id}`} className="flex w-full flex-wrap items-center justify-between gap-3 px-5 py-4 text-left text-sm hover:bg-ink/[0.04]" onClick={() => { location.hash = `companies/${p.id}`; }}><div><p className="font-semibold">{p.name || p.live_place?.name || `Google prospect #${p.id}`}</p><p className="text-muted">Company / saved lead · {p.live_place?.phone || 'No phone listed'} · {p.live_place?.website || 'No website listed'}</p><p className="mt-1 text-xs text-muted">{p.live_place?.address || 'Location unavailable'} · {p.source} · {p.stage}</p></div><span className="text-accent">Open profile / add contact →</span></button>)}
-      </div> : <Empty>No contacts or saved business prospects yet.</Empty>}
-      {prospects.items.length > 0 && <p className="mt-3 text-xs text-muted">Live business listing details provided by Google Maps. Only Place IDs and independently entered CRM details are stored.</p>}
-      {prospects.items.some((item) => item.live_loaded === false) && <button className="btn mt-3" disabled={prospectsLiveLoading} onClick={loadMoreProspectDetails}>{prospectsLiveLoading ? 'Loading live details…' : 'Load more live prospect details'}</button>}
-      {prospectsLiveError && <p role="alert" className="mt-2 text-sm text-accent">Live details unavailable: {prospectsLiveError}</p>}
-      {prospects.items.length < prospects.total && <button className="btn mt-4" onClick={async () => { try { const next = await api(`/api/crm/prospects?limit=25&offset=${prospects.items.length}`); setProspects((current) => ({ total: next.total, items: [...current.items, ...next.items] })); } catch (err) { notify(err.message, 'error'); } }}>Load more saved businesses</button>}</>}
+      </div> : <ContactsWorkspace notify={notify} role={role} username={username} />}
     </>}
 
     {section === 'pipeline' && !loading && <>

@@ -4,6 +4,7 @@ import hmac
 import re
 from datetime import datetime, timedelta, timezone
 from secrets import token_urlsafe
+from typing import Literal
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
@@ -76,6 +77,7 @@ class SendTemplateIn(BaseModel):
     template_name: str = Field(pattern=r"^[a-z0-9_]{1,150}$")
     language: str = Field(default="en_US", pattern=r"^[a-z]{2,3}(?:_[A-Z]{2})?$")
     body_parameters: list[str] = Field(default_factory=list, max_length=10)
+    purpose: Literal["general", "proposal"] = "general"
 
 
 class SwitchesIn(BaseModel):
@@ -199,7 +201,7 @@ def send_template(body: SendTemplateIn, user: dict = Depends(actor), db: Session
     _allow(user, {"owner", "sales_manager", "sales_executive"})
     previous = db.scalar(select(WhatsAppMessage).where(WhatsAppMessage.client_request_id == body.client_request_id))
     if previous:
-        if previous.contact_id != body.contact_id or previous.template_name != body.template_name:
+        if previous.contact_id != body.contact_id or previous.template_name != body.template_name or previous.purpose != body.purpose:
             raise HTTPException(409, "This request ID was already used for another message.")
         return _out(previous)
     config = _config(db)
@@ -233,7 +235,7 @@ def send_template(body: SendTemplateIn, user: dict = Depends(actor), db: Session
     since = datetime.now(timezone.utc) - timedelta(hours=24)
     if (db.scalar(select(func.count(WhatsAppMessage.id)).where(WhatsAppMessage.direction == "outbound", WhatsAppMessage.created_at >= since)) or 0) >= 25:
         raise HTTPException(429, "RDS CRM limits WhatsApp sending to 25 messages per day.")
-    message = WhatsAppMessage(client_request_id=body.client_request_id, contact_id=contact.id, company_id=contact.company_id, phone=phone, direction="outbound", message_type="template", template_name=body.template_name, body=" | ".join(body.body_parameters), status="pending")
+    message = WhatsAppMessage(client_request_id=body.client_request_id, contact_id=contact.id, company_id=contact.company_id, phone=phone, direction="outbound", message_type="template", template_name=body.template_name, purpose=body.purpose, body=" | ".join(body.body_parameters), status="pending")
     db.add(message)
     try:
         db.commit()

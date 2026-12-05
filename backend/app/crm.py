@@ -15,7 +15,7 @@ from .auth import password_hash, require_user
 from .business_details import apply_authorized_enrichment, authorized_company_name, independent_source, resolve_business_details
 from .config import get_settings
 from .db import get_db
-from .models import Activity, Company, Contact, CRMTask, CRMUser, Deal, EmailMessage, Lead, PipelineStage
+from .models import Activity, Company, Contact, CRMTask, CRMUser, Deal, EmailMessage, Engagement, Lead, PipelineStage
 from .places import PlacesError
 
 router = APIRouter(prefix="/api/crm", dependencies=[Depends(require_user)])
@@ -58,8 +58,9 @@ def _log(db: Session, user: dict, action: str, detail: str = "", *, company_id=N
 
 def _out(row):
     data = {c.key: getattr(row, c.key) for c in row.__table__.columns}
-    if "value" in data and isinstance(data["value"], Decimal):
-        data["value"] = float(data["value"])
+    for key in ("value", "agreed_value"):
+        if key in data and isinstance(data[key], Decimal):
+            data[key] = float(data[key])
     data.pop("password_hash", None)
     return data
 
@@ -261,6 +262,12 @@ class DealIn(BaseModel):
     probability: int = Field(default=0, ge=0, le=100)
     priority: Literal["low", "normal", "high"] = "normal"
     service: str = Field(default="", max_length=150)
+    project_scope: str = Field(default="", max_length=5000)
+    agreed_value: Decimal | None = Field(default=None, ge=0)
+    project_start: datetime | None = None
+    expected_delivery: datetime | None = None
+    related_proposal: str = Field(default="", max_length=500)
+    related_quotation: str = Field(default="", max_length=500)
     assigned_to: str = Field(default="", max_length=100)
     expected_close: datetime | None = None
     next_action: str = Field(default="", max_length=2000)
@@ -275,6 +282,12 @@ class DealPatch(BaseModel):
     probability: int | None = Field(default=None, ge=0, le=100)
     priority: Literal["low", "normal", "high"] | None = None
     service: str | None = Field(default=None, max_length=150)
+    project_scope: str | None = Field(default=None, max_length=5000)
+    agreed_value: Decimal | None = Field(default=None, ge=0)
+    project_start: datetime | None = None
+    expected_delivery: datetime | None = None
+    related_proposal: str | None = Field(default=None, max_length=500)
+    related_quotation: str | None = Field(default=None, max_length=500)
     assigned_to: str | None = Field(default=None, max_length=100)
     expected_close: datetime | None = None
     next_action: str | None = Field(default=None, max_length=2000)
@@ -482,6 +495,7 @@ async def company_detail(company_id: int, request: Request, include_live: bool =
         "deals": [_out(r) for r in db.scalars(select(Deal).where(Deal.company_id == row.id).order_by(Deal.created_at.desc()))],
         "tasks": [_out(r) for r in db.scalars(select(CRMTask).where(CRMTask.company_id == row.id).order_by(CRMTask.created_at.desc()))],
         "activities": [_out(r) for r in db.scalars(select(Activity).where(Activity.company_id == row.id).order_by(Activity.created_at.desc()).limit(100))],
+        "engagements": [_out(r) for r in db.scalars(select(Engagement).where(Engagement.company_id == row.id).order_by(Engagement.occurred_at.desc()).limit(100))],
     }
 
 
@@ -614,6 +628,7 @@ async def contact_detail(contact_id: int, request: Request, user: dict = Depends
         "lead_id": db.scalar(select(Lead.id).where(Lead.contact_id == row.id)),
         "deals": [_out(r) for r in db.scalars(select(Deal).where(Deal.contact_id == row.id))],
         "activities": [_out(r) for r in db.scalars(select(Activity).where(Activity.contact_id == row.id).order_by(Activity.created_at.desc()).limit(100))],
+        "engagements": [_out(r) for r in db.scalars(select(Engagement).where(Engagement.contact_id == row.id).order_by(Engagement.occurred_at.desc()).limit(100))],
     }
 
 
