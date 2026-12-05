@@ -48,7 +48,26 @@ function NotesInput({ row, onNotes }) {
   );
 }
 
-export default function LeadTable({ rows, selected, setSelected, savedIds, loading, onNotes, onAddToCRM, empty, actions, footer }) {
+function detailTitle(row) {
+  if (row.details_status === 'loading') return row.name || 'Loading details…';
+  if (row.details_status === 'unavailable') return row.name || 'Details unavailable';
+  if (row.details_status === 'failed') return row.name || 'Details request failed';
+  if (row.stale) return 'Listing no longer found on Google';
+  if (row.error) return `Couldn’t load: ${row.error}`;
+  return row.name || 'Unnamed business';
+}
+
+function DetailsNote({ row, onRetryDetails, busy }) {
+  if (!row.details_status || row.details_status === 'loaded') return null;
+  return <span className={`mt-1 block text-xs ${row.details_status === 'failed' ? 'text-accent' : 'text-muted'}`}>
+    {row.details_status === 'loading' ? 'Loading details' : row.details_status === 'unavailable'
+      ? 'Details unavailable from Google' : `Request failed${row.error ? `: ${row.error}` : ''}`}
+    {row.details_status === 'failed' && onRetryDetails && <button type="button" className="ml-2 underline disabled:opacity-50"
+      disabled={busy} onClick={() => onRetryDetails(row)} aria-label={`Retry details for ${row.name || row.place_id}`}>Retry details</button>}
+  </span>;
+}
+
+export default function LeadTable({ rows, selected, setSelected, savedIds, loading, onNotes, onAddToCRM, onRetryDetails, retryDetailsBusy = false, empty, actions, footer }) {
   const [q, setQ] = useState('');
   const [site, setSite] = useState('all');
   const [sort, setSort] = useState('none');
@@ -134,8 +153,8 @@ export default function LeadTable({ rows, selected, setSelected, savedIds, loadi
                   <input type="checkbox" className="h-5 w-5 accent-[rgb(var(--accent))]" aria-label={`Select ${r.name || r.key}`} checked={selected.has(r.key)} onChange={() => toggle(r.key)} />
                 </label>
                 <div className="min-w-0 flex-1 pt-2">
-                  <p className="break-words font-semibold">{r.stale ? 'Listing no longer found on Google' : r.error ? `Couldn’t load: ${r.error}` : r.details_pending ? r.name || `Saved listing · ${r.place_id}` : r.name || 'Unnamed business'}</p>
-                  {r.details_pending && <p className="mt-1 text-xs text-muted">Live details not loaded yet</p>}
+                  <p className="break-words font-semibold">{detailTitle(r)}</p>
+                  <DetailsNote row={r} onRetryDetails={onRetryDetails} busy={retryDetailsBusy} />
                   {savedIds?.has(r.key) && <span className="mt-1 inline-block rounded-full bg-accent/10 px-2 py-0.5 text-xs font-medium text-accent">Saved</span>}
                 </div>
               </div>
@@ -179,10 +198,8 @@ export default function LeadTable({ rows, selected, setSelected, savedIds, loadi
                 <tr key={r.key} className={`border-t border-line transition-colors hover:bg-ink/[0.03] ${selected.has(r.key) ? 'bg-accent/[0.06]' : ''}`}>
                   <td className="px-4 py-3.5"><input type="checkbox" className="h-4 w-4 accent-[rgb(var(--accent))]" aria-label={`Select ${r.name || r.key}`} checked={selected.has(r.key)} onChange={() => toggle(r.key)} /></td>
                   <td className="min-w-[210px] max-w-[260px] break-words px-4 py-3.5">
-                    {r.stale ? <span className="text-muted">Listing no longer found on Google</span>
-                      : r.error ? <span className="text-muted">Couldn’t load: {r.error}</span>
-                      : <span className="font-semibold">{r.name || (r.details_pending ? `Saved listing · ${r.place_id}` : 'Unnamed business')}</span>}
-                    {r.details_pending && <span className="mt-1 block text-xs text-muted">Live details not loaded yet</span>}
+                    <span className={r.details_status === 'failed' || r.details_status === 'unavailable' || r.stale || r.error ? 'text-muted' : 'font-semibold'}>{detailTitle(r)}</span>
+                    <DetailsNote row={r} onRetryDetails={onRetryDetails} busy={retryDetailsBusy} />
                     {savedIds?.has(r.key) && <span className="ml-2 rounded-full bg-accent/10 px-2 py-0.5 text-[11px] font-medium text-accent">Saved</span>}
                   </td>
                   <td className="whitespace-nowrap px-4 py-3.5">

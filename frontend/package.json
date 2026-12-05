@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "eslint src",
-    "test": "node --test src/searchFilters.test.js src/outreach.test.js",
+    "test": "node --test src/searchFilters.test.js src/outreach.test.js src/savedDetails.test.js",
     "preview": "vite preview"
   },
   "dependencies": {

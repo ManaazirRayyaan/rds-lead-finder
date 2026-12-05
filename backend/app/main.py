@@ -260,14 +260,22 @@ async def lead_details(body: LeadDetailsRequest, user: dict = Depends(actor), cl
     started = perf_counter()
     details = await asyncio.gather(*(client.details(lookup[lead_id]) for lead_id in wanted), return_exceptions=True)
     items = []
+    failed = 0
     for lead_id, detail in zip(wanted, details):
         if isinstance(detail, PlacesError):
-            raise detail
+            failed += 1
+            items.append({"id": lead_id, "requested_place_id": lookup[lead_id], "place": None,
+                          "stale": False, "error": detail.message, "error_status": detail.status})
+            continue
         if isinstance(detail, Exception):
             logger.exception("Unexpected Places detail failure for saved lead", exc_info=detail)
-            raise PlacesError("Could not load details from Google.") from detail
-        items.append({"id": lead_id, "place": detail, "stale": detail is None})
-    logger.info("saved_leads_details places_ms=%.1f count=%s", (perf_counter() - started) * 1000, len(items))
+            failed += 1
+            items.append({"id": lead_id, "requested_place_id": lookup[lead_id], "place": None,
+                          "stale": False, "error": "Could not load details from Google.", "error_status": 502})
+            continue
+        items.append({"id": lead_id, "requested_place_id": lookup[lead_id],
+                      "place": detail, "stale": detail is None, "error": ""})
+    logger.info("saved_leads_details places_ms=%.1f count=%s failed=%s", (perf_counter() - started) * 1000, len(items), failed)
     return {"items": items}
 
 

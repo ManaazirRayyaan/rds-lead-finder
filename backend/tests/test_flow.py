@@ -426,6 +426,7 @@ def test_live_details_are_bounded_deduplicated_and_authorized(logged_in):
     result = logged_in.post("/api/leads/details", json={"lead_ids": [lead_id, lead_id]})
     assert result.status_code == 200
     assert len(result.json()["items"]) == 1
+    assert result.json()["items"][0]["requested_place_id"] == "A1"
     assert result.json()["items"][0]["place"]["name"] == "Smile Dental"
     assert len(urls) == 1
     logged_in.post("/api/auth/logout")
@@ -438,8 +439,22 @@ def test_upstream_detail_errors_are_reported(logged_in):
     client.post("/api/leads", json={"place_ids": ["ERR"]})
     lead_id = client.get("/api/leads").json()["items"][0]["id"]
     response = client.post("/api/leads/details", json={"lead_ids": [lead_id]})
-    assert response.status_code == 502
-    assert "temporary failure" in response.json()["detail"]
+    assert response.status_code == 200
+    item = response.json()["items"][0]
+    assert item["requested_place_id"] == "ERR" and item["place"] is None
+    assert item["error_status"] == 502 and "temporary failure" in item["error"]
+
+
+def test_live_detail_batch_returns_success_stale_and_error_independently(logged_in):
+    records = logged_in.post("/api/leads", json={"place_ids": ["A1", "ERR", "ZZ", "B2"]}).json()["records"]
+    response = logged_in.post("/api/leads/details", json={"lead_ids": [row["lead_id"] for row in records]})
+    assert response.status_code == 200
+    items = {row["requested_place_id"]: row for row in response.json()["items"]}
+    assert items["A1"]["place"]["name"] == "Smile Dental"
+    assert items["B2"]["place"]["name"] == "Care Clinic"
+    assert items["ERR"]["error_status"] == 502 and items["ERR"]["place"] is None
+    assert items["ZZ"]["stale"] is True and items["ZZ"]["place"] is None
+    assert len(urls) == 4
 
 
 def test_place_id_path_is_encoded_and_bad_google_json_is_reported(logged_in):
@@ -455,8 +470,8 @@ def test_place_id_path_is_encoded_and_bad_google_json_is_reported(logged_in):
         db.commit()
     lead_id = client.get("/api/leads").json()["items"][0]["id"]
     response = client.post("/api/leads/details", json={"lead_ids": [lead_id]})
-    assert response.status_code == 502
-    assert response.json()["detail"] == "Google Places returned an invalid response."
+    assert response.status_code == 200
+    assert response.json()["items"][0]["error"] == "Google Places returned an invalid response."
 
 
 def test_exports_neutralize_spreadsheet_formulas_and_encode_links():

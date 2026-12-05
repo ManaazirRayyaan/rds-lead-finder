@@ -5,6 +5,7 @@ import LeadTable from '../components/LeadTable';
 import ExportMenu from '../components/ExportMenu';
 import PageHeader from '../components/PageHeader';
 import BulkImportToolbar from '../components/BulkImportToolbar';
+import { loadVisibleDetails, mergeDetailPatches } from '../savedDetails';
 
 export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false }) {
   const [size, setSize] = useState(25);
@@ -13,7 +14,6 @@ export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false
   const [data, setData] = useState({ total: 0, items: [], offset: 0, size: 25 });
   const [state, setState] = useState({ loading: true, error: '' });
   const [enriching, setEnriching] = useState(false);
-  const [detailsError, setDetailsError] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [selected, setSelected] = useState(new Set());
   const [allMatching, setAllMatching] = useState(false);
@@ -28,17 +28,15 @@ export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false
   const enrich = useCallback(async (items, requestId, signal) => {
     if (!items.length) return;
     setEnriching(true);
-    setDetailsError('');
     try {
-      for (let start = 0; start < items.length; start += 10) {
-        const batch = items.slice(start, start + 10);
-        const result = await api('/api/leads/details', { method: 'POST', body: { lead_ids: batch.map((item) => item.id) }, signal });
-        if (requestId !== loadRequest.current) return;
-        const byId = new Map(result.items.map((item) => [item.id, item]));
-        setData((current) => ({ ...current, items: current.items.map((item) => byId.has(item.id) ? { ...item, ...byId.get(item.id) } : item) }));
-      }
-    } catch (error) {
-      if (error.name !== 'AbortError' && requestId === loadRequest.current) setDetailsError(error.message);
+      await loadVisibleDetails({ items, signal,
+        requestBatch: (leadIds, batchSignal) => api('/api/leads/details', {
+          method: 'POST', body: { lead_ids: leadIds }, signal: batchSignal,
+        }),
+        isCurrent: () => requestId === loadRequest.current,
+        onProgress: (patches) => setData((current) => requestId === loadRequest.current
+          ? { ...current, items: mergeDetailPatches(current.items, patches) } : current),
+      });
     } finally {
       if (requestId === loadRequest.current) setEnriching(false);
     }
@@ -51,15 +49,14 @@ export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false
     controllerRef.current = controller;
     setState({ loading: true, error: '' });
     setEnriching(false);
-    setDetailsError('');
     try {
       const params = new URLSearchParams({ limit: String(size), offset: String(offset), q: debouncedQuery });
       const d = await api(`/api/leads?${params}`, { signal: controller.signal });
       if (requestId !== loadRequest.current) return;
       if (!d.items.length && offset > 0) { setOffset(Math.max(0, offset - size)); return; }
-      setData({ ...d, offset, size });
+      setData({ ...d, offset, size, items: d.items.map((item) => ({ ...item, details_status: 'loading' })) });
       setState({ loading: false, error: '' });
-      void enrich(d.items.filter((item) => !Object.hasOwn(item, 'place')).slice(0, 10), requestId, controller.signal);
+      void enrich(d.items, requestId, controller.signal);
     } catch (e) {
       if (e.name !== 'AbortError' && requestId === loadRequest.current) setState({ loading: false, error: e.message });
     }
@@ -67,16 +64,34 @@ export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false
   useEffect(() => { load(); }, [load]);
   useEffect(() => () => { ++loadRequest.current; controllerRef.current?.abort(); }, []);
 
-  const remaining = data.items.filter((item) => !Object.hasOwn(item, 'place'));
-  const loadRemaining = () => {
-    if (!enriching && remaining.length && controllerRef.current) {
-      void enrich(remaining, loadRequest.current, controllerRef.current.signal);
-    }
+  const retryDetails = (row) => {
+    if (enriching || state.loading || !controllerRef.current || controllerRef.current.signal.aborted) return;
+    const item = data.items.find((candidate) => candidate.id === row.id && candidate.place_id === row.place_id);
+    if (!item || item.details_status !== 'failed') return;
+    setData((current) => ({ ...current, items: mergeDetailPatches(current.items, [{
+      id: item.id, requested_place_id: item.place_id, details_status: 'loading', error: '', error_status: null,
+    }]) }));
+    void enrich([item], loadRequest.current, controllerRef.current.signal);
   };
+
+  const retryFailed = () => {
+    if (enriching || state.loading || !controllerRef.current || controllerRef.current.signal.aborted) return;
+    const failed = data.items.filter((item) => item.details_status === 'failed');
+    if (!failed.length) return;
+    setData((current) => ({ ...current, items: mergeDetailPatches(current.items, failed.map((item) => ({
+      id: item.id, requested_place_id: item.place_id, details_status: 'loading', error: '', error_status: null,
+    }))) }));
+    void enrich(failed, loadRequest.current, controllerRef.current.signal);
+  };
+
+  const loadingDetails = data.items.filter((item) => item.details_status === 'loading').length;
+  const failedDetails = data.items.filter((item) => item.details_status === 'failed').length;
+  const unavailableDetails = data.items.filter((item) => item.details_status === 'unavailable').length;
+  const loadedDetails = data.items.filter((item) => item.details_status === 'loaded').length;
 
   const rows = useMemo(() => data.items.map((it) => ({
     key: it.place_id, id: it.id, company_id: it.company_id, notes: it.notes, stale: !!it.stale, error: it.error,
-    place_id: it.place_id, details_pending: !Object.hasOwn(it, 'place'), name: it.place?.name || it.company_name || '', phone: it.place?.phone || '', phone_tel: it.place?.phone_tel || '',
+    place_id: it.place_id, details_status: it.details_status || 'loading', details_pending: it.details_status === 'loading', name: it.place?.name || it.company_name || '', phone: it.place?.phone || '', phone_tel: it.place?.phone_tel || '',
     website: it.place?.website || '', website_availability: it.place?.website_availability || 'unknown',
     rating: it.place?.rating ?? null, review_count: it.place?.review_count ?? null, business_status: it.place?.business_status || 'UNKNOWN',
     address: it.place?.address || '',
@@ -121,7 +136,7 @@ export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false
 
   return (
     <>
-      <PageHeader title="Saved leads">Your shortlist appears immediately. Live Google details load for the first 10 listings; load more when you need them.</PageHeader>
+      <PageHeader title="Saved leads">Your shortlist appears immediately. Live Google details load automatically for every listing on the current page.</PageHeader>
 
       <input className="field mb-5 max-w-sm" type="search" aria-label="Filter saved leads" placeholder="Filter by CRM details or Place ID" value={query} onChange={(e) => { setQuery(e.target.value); setOffset(0); setSelected(new Set()); setAllMatching(false); }} />
 
@@ -138,9 +153,10 @@ export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false
 
       {!state.loading && data.items.length > 0 && (
         <div className="mb-4 flex flex-wrap items-center gap-3 text-sm text-muted" role="status">
-          {enriching ? <><Loader2 size={16} className="animate-spin" /> Loading live business details…</> : remaining.length ? <>{remaining.length} listing{remaining.length === 1 ? '' : 's'} awaiting live details.</> : 'Live details loaded for this page.'}
-          {!enriching && remaining.length > 0 && <button className="btn h-9" onClick={loadRemaining}>Load remaining live details</button>}
-          {detailsError && <span className="text-accent">{detailsError} Try loading the remaining details again.</span>}
+          {enriching && <Loader2 size={16} className="animate-spin" />}
+          {loadingDetails ? `Loading details: ${loadedDetails} loaded, ${loadingDetails} pending` : `${loadedDetails} details loaded`}
+          {unavailableDetails > 0 && <span>{unavailableDetails} unavailable</span>}
+          {failedDetails > 0 && <><span className="text-accent">{failedDetails} request failed</span><button className="btn h-9" disabled={enriching} onClick={retryFailed}>Retry failed details</button></>}
         </div>
       )}
 
@@ -162,6 +178,8 @@ export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false
             setSelected={(next) => { setAllMatching(false); setSelected(next); }}
             onAddToCRM={openOrSaveCRM}
             onNotes={saveNote}
+            onRetryDetails={retryDetails}
+            retryDetailsBusy={enriching}
             footer={<>Business data provided by <span translate="no" className="whitespace-nowrap font-normal">Google Maps</span>. Search, filter and sort apply to the leads on this page.</>}
             empty={null}
             actions={(visibleRows) => <>
