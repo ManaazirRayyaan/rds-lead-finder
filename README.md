@@ -64,7 +64,7 @@ uvicorn app.main:app --reload --port 8000
 ```
 Run the tests (they use a temporary SQLite file and a fake Google transport, no key needed): `python -m pytest`. To additionally verify a real current Overture release end to end, run `OVERTURE_LIVE=1 python -m pytest -k overture_live` from `backend/` with network access.
 
-Saved leads now load a fast CRM-only page followed by up to 10 live Google listing details. Use **Load remaining live details** for more rows; live fields are not stored or exported. See [PERFORMANCE.md](PERFORMANCE.md) for measurements, limits, and rollout notes.
+Saved Leads and Companies load a paginated CRM page first, then resolve live Google listing details for every visible Place-ID row in batches of at most 10, up to the 100-row visible-page budget. Failed lookups can be retried without deleting the saved lead. Independently sourced, explicitly linked business fields appear immediately and can be exported when the dataset grants storage and export rights; live Google fields remain display-only. The export review shows how many selected rows have exportable names, phones, websites, and addresses before downloading. See [PERFORMANCE.md](PERFORMANCE.md) for measurements, limits, and rollout notes.
 
 ### 3. Frontend
 ```bash

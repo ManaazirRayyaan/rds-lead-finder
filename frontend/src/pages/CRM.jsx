@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, Check, Plus, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Check, Plus, RefreshCw } from 'lucide-react';
 import { api, store } from '../api';
 import PageHeader from '../components/PageHeader';
 import QuickOutreach from '../components/QuickOutreach';
-import ExportMenu from '../components/ExportMenu';
 import ContactsWorkspace from './ContactsWorkspace';
+import CompaniesList from './CompaniesList';
 
 const TITLES = { companies: 'Companies', contacts: 'Contacts', pipeline: 'Deals & pipeline', tasks: 'Tasks', team: 'Team' };
 const money = (value, currency = 'INR') => new Intl.NumberFormat('en-IN', { style: 'currency', currency, maximumFractionDigits: 0 }).format(Number(value || 0));
@@ -93,8 +93,7 @@ export default function CRM({ section, recordId, notify, role, username }) {
   const [selected, setSelected] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [query, setQuery] = useState('');
-  const [selectedCompanyIds, setSelectedCompanyIds] = useState(new Set());
+  const [companyListVersion, setCompanyListVersion] = useState(0);
   const [showForm, setShowForm] = useState(false);
   const [companyForm, setCompanyForm] = useState(initialCompany);
   const [contactForm, setContactForm] = useState(initialContact);
@@ -110,7 +109,8 @@ export default function CRM({ section, recordId, notify, role, username }) {
     const requestId = ++loadRequest.current;
     setLoading(true); setError('');
     try {
-      const needsCompanies = ['companies', 'contacts', 'pipeline', 'tasks'].includes(section);
+      // The Companies list owns its paginated query; do not preload 500 off-screen rows here.
+      const needsCompanies = ['contacts', 'pipeline', 'tasks'].includes(section);
       const [c, d, s, t, users] = await Promise.all([
         needsCompanies ? api('/api/crm/companies') : null,
         section === 'pipeline' ? api('/api/crm/deals') : null,
@@ -120,6 +120,7 @@ export default function CRM({ section, recordId, notify, role, username }) {
       ]);
       if (requestId !== loadRequest.current) return;
       if (c) setCompanies(c);
+      if (section === 'companies') setCompanyListVersion((current) => current + 1);
       if (d) setDeals(d);
       if (s) setStages(s);
       if (t) setTasks(t);
@@ -132,7 +133,7 @@ export default function CRM({ section, recordId, notify, role, username }) {
     void load();
     return () => { ++request.current; };
   }, [load]);
-  useEffect(() => { setSelected(null); setShowForm(false); setQuery(''); setSelectedCompanyIds(new Set()); }, [section]);
+  useEffect(() => { setSelected(null); setShowForm(false); }, [section]);
   useEffect(() => {
     if (!recordId || !['companies', 'contacts'].includes(section)) return;
     let active = true;
@@ -227,17 +228,10 @@ export default function CRM({ section, recordId, notify, role, username }) {
 
   const canSalesWrite = ['owner', 'sales_manager', 'sales_executive'].includes(role);
   const companyName = (id) => companies.find((c) => c.id === id)?.name || `Company #${id}`;
-  const filteredCompanies = useMemo(() => companies.filter((c) => [c.name, c.city, c.email, c.tags, c.place_id].some((v) => (v || '').toLowerCase().includes(query.toLowerCase()))), [companies, query]);
-
   return <>
     <div className="flex flex-wrap items-start justify-between gap-3">
-      <PageHeader title={TITLES[section]}>{section === 'companies' ? 'RDS-owned client records. Linked Google listings are identified by Place ID only.' : section === 'pipeline' ? 'Move opportunities across your sales stages.' : section === 'tasks' ? 'Keep follow-ups and next actions on track.' : section === 'team' ? 'Manage internal access and roles.' : 'Track businesses, conversations, follow-ups, and linked deals in one workspace.'}</PageHeader>
+      <PageHeader title={TITLES[section]}>{section === 'companies' ? 'Browse CRM businesses. Authorized details appear immediately; linked Google listings resolve live on the visible page.' : section === 'pipeline' ? 'Move opportunities across your sales stages.' : section === 'tasks' ? 'Keep follow-ups and next actions on track.' : section === 'team' ? 'Manage internal access and roles.' : 'Track businesses, conversations, follow-ups, and linked deals in one workspace.'}</PageHeader>
       <div className="flex w-full flex-wrap gap-2 sm:w-auto"><button className="btn" onClick={load} disabled={loading} aria-label="Refresh"><RefreshCw size={16} /></button>
-        {section === 'companies' && canSalesWrite && <ExportMenu notify={notify} scopes={[
-          { label: 'All filtered companies', scope: 'companies', q: query },
-          { label: 'Selected companies', scope: 'companies_selected', count: selectedCompanyIds.size, company_ids: [...selectedCompanyIds] },
-          { label: 'All CRM contacts', scope: 'contacts' },
-        ]} />}
         {((section === 'team' && role === 'owner') || (section === 'tasks' && role === 'project_manager') || (section !== 'team' && canSalesWrite)) && <button className="btn btn-primary" onClick={() => { setSelected(null); setShowForm(!showForm); }}><Plus size={16} /> New {({ companies: 'company', contacts: 'contact', pipeline: 'deal', tasks: 'task', team: 'member' })[section]}</button>}
       </div>
     </div>
@@ -264,10 +258,11 @@ export default function CRM({ section, recordId, notify, role, username }) {
       </form>}
       {selected ? <div className="space-y-5">
         <button className="text-sm text-accent hover:underline" onClick={() => { setSelected(null); location.hash = 'companies'; }}>← All companies</button>
-        <div className="panel p-5"><h2 className="break-words text-xl font-semibold">{selected.name || selected.live_place?.name || 'Unnamed Maps prospect'}</h2><p className="mt-1 break-all text-sm text-muted">{selected.place_id ? `Google Place ID: ${selected.place_id} · ` : ''}Assigned to {selected.assigned_to || 'unassigned'}</p>
+        <div className="panel p-5"><h2 className="break-words text-xl font-semibold">{selected.resolved_details?.name?.value || 'Business details unavailable'}</h2><p className="mt-1 text-sm text-muted">Assigned to {selected.assigned_to || 'unassigned'}{selected.live_place && ' · Google Maps live details shown below'}</p>
           <BusinessDetails details={selected.resolved_details} />
-          {selected.place_id && !selected.name && selected.live_place?.name && <p className="mt-3 text-sm text-muted">To personalize outbound messages with this name, add it from an independent source to the CRM profile and record that source.</p>}
-          {selected.live_error && <p className="mt-3 text-sm text-muted">Live listing details could not be loaded: {selected.live_error}</p>}
+          {selected.place_id && !selected.outreach_name && selected.resolved_details?.name?.value && <p className="mt-3 text-sm text-muted">To personalize outbound messages with this name, add it from an independently usable source to the CRM profile and record that source.</p>}
+          {selected.place_id && !selected.live_place && <p className="mt-3 text-sm text-muted">{selected.live_error ? `Live listing request failed: ${selected.live_error}` : 'Live listing details unavailable.'} <button className="text-accent underline" onClick={() => selectCompany(selected.id)}>Retry details</button></p>}
+          {selected.place_id && <details className="mt-3 text-xs text-muted"><summary className="cursor-pointer">Technical listing reference</summary><p className="mt-1 break-all">Google Place ID: {selected.place_id}</p></details>}
           {canSalesWrite && <details className="mt-5 rounded-xl border border-line p-4"><summary className="cursor-pointer font-medium">Edit independently sourced CRM details</summary><form className="mt-4 grid gap-4 sm:grid-cols-2" onSubmit={updateCompany}>
             {['name', 'website', 'industry', 'email', 'phone', 'address', 'city', 'state', 'country', 'tags', 'notes'].map((key) => <Field key={key} label={key.replace('_', ' ')} value={companyForm[key]} onChange={(v) => setCompanyForm({ ...companyForm, [key]: v })} required={key === 'name' && !selected.place_id} />)}
             <IndependentDetailsFields form={companyForm} setForm={setCompanyForm} />
@@ -286,10 +281,7 @@ export default function CRM({ section, recordId, notify, role, username }) {
           <div className="panel p-5"><h3 className="font-semibold">Activity</h3>{selected.activities.map((a) => <p className="mt-3 text-sm" key={a.id}>{a.action.replace('.', ' ')} · {a.detail} <span className="text-xs text-muted">{date(a.created_at)}</span></p>)}{canSalesWrite && <form className="mt-4 flex gap-2" onSubmit={(e) => addNote(e, { company_id: selected.id })}><input className="field" placeholder="Add an internal note" value={note} onChange={(e) => setNote(e.target.value)} required maxLength={5000} /><button className="btn btn-primary">Add</button></form>}</div>
           <div className="panel p-5"><h3 className="font-semibold">Manual outreach & conversation history</h3>{selected.engagements?.length ? selected.engagements.map((item) => <p className="mt-3 text-sm" key={item.id}>{item.action.replaceAll('_', ' ')} · {item.status === 'withdrawn' ? 'corrected' : 'manually confirmed'} · {item.summary || item.outcome || item.reason || item.notes} <span className="text-xs text-muted">{date(item.occurred_at)}</span></p>) : <p className="mt-2 text-sm text-muted">No manual engagement yet.</p>}<button className="mt-4 text-sm text-accent underline" onClick={() => { store.set('rds_compose_contact', ''); store.set('rds_compose_company', String(selected.id)); location.hash = 'communications'; }}>View all communications</button></div>
         </div>
-      </div> : <>
-        <input className="field mb-4 max-w-sm" placeholder="Search companies" aria-label="Search companies" value={query} onChange={(e) => setQuery(e.target.value)} />
-        {filteredCompanies.length ? <div className="panel divide-y divide-line overflow-hidden">{filteredCompanies.map((c) => <div key={c.id} className="flex items-center gap-2 px-4 hover:bg-ink/[0.04]"><input type="checkbox" className="h-5 w-5 shrink-0" aria-label={`Select ${c.name || `company ${c.id}`}`} checked={selectedCompanyIds.has(c.id)} onChange={(e) => setSelectedCompanyIds((current) => { const next = new Set(current); if (e.target.checked) next.add(c.id); else next.delete(c.id); return next; })} /><button className="flex min-w-0 flex-1 items-center justify-between gap-3 py-4 text-left text-sm" onClick={() => { setCompanyForm({ ...initialCompany, ...c, name: c.name || '' }); selectCompany(c.id); }}><span><span className="font-semibold">{c.name || 'Unnamed Maps prospect'}</span><span className="ml-2 text-muted">{c.city || c.place_id || 'Manual record'}</span></span><ArrowRight size={16} /></button></div>)}</div> : <Empty>No companies yet. Add one manually or send a Maps lead to CRM.</Empty>}
-      </>}
+      </div> : <CompaniesList notify={notify} canExport={canSalesWrite} refreshKey={companyListVersion} />}
     </>}
 
     {section === 'contacts' && !loading && <>
@@ -302,7 +294,7 @@ export default function CRM({ section, recordId, notify, role, username }) {
         <button className="btn btn-primary sm:col-span-2">Create contact</button>
       </form>}
       {selected ? <div className="space-y-5"><button className="text-sm text-accent hover:underline" onClick={() => { setSelected(null); location.hash = 'contacts'; }}>← All contacts</button>
-        <div className="panel p-5"><h2 className="text-xl font-semibold">{selected.contact_type === 'business' ? (selected.company?.name || selected.live_place?.name || 'Business contact') : `${selected.first_name} ${selected.last_name}`}</h2><p className="mt-1 text-sm text-muted">{selected.contact_type === 'business' ? 'Business-level contact' : selected.job_title || 'Person'}{selected.company ? ` · ${selected.company.name || selected.live_place?.name || 'Linked company'}` : ''}</p><div className="mt-3 flex flex-wrap gap-4 text-sm">{selected.email && <a href={`mailto:${selected.email}`} className="text-accent hover:underline">{selected.email}</a>}{selected.phone && <a href={`tel:${selected.phone}`} className="text-accent hover:underline">{selected.phone}</a>}<span className="text-muted">Outreach consent: {selected.consent ? 'yes' : 'not recorded'}</span></div><p className="mt-2 text-xs text-muted">{selected.company?.website || selected.live_place?.website || 'No website recorded'} · {selected.company?.city || selected.live_place?.address || 'Location unavailable'} · {selected.company?.source || 'Manual source'} · {selected.company?.stage || 'New Lead'}</p>{selected.live_place && <p className="mt-1 text-xs text-muted">Live listing details provided by Google Maps.</p>}
+        <div className="panel p-5"><h2 className="text-xl font-semibold">{selected.contact_type === 'business' ? (selected.company?.display_name || selected.live_place?.name || 'Business contact') : `${selected.first_name} ${selected.last_name}`}</h2><p className="mt-1 text-sm text-muted">{selected.contact_type === 'business' ? 'Business-level contact' : selected.job_title || 'Person'}{selected.company ? ` · ${selected.company.display_name || selected.live_place?.name || 'Linked company'}` : ''}</p><div className="mt-3 flex flex-wrap gap-4 text-sm">{selected.email && <a href={`mailto:${selected.email}`} className="text-accent hover:underline">{selected.email}</a>}{selected.phone && <a href={`tel:${selected.phone}`} className="text-accent hover:underline">{selected.phone}</a>}<span className="text-muted">Outreach consent: {selected.consent ? 'yes' : 'not recorded'}</span></div><p className="mt-2 text-xs text-muted">{selected.company?.website || selected.live_place?.website || 'No website recorded'} · {selected.company?.city || selected.live_place?.address || 'Location unavailable'} · {selected.company?.source || 'Manual source'} · {selected.company?.stage || 'New Lead'}</p>{selected.live_place && <p className="mt-1 text-xs text-muted">Live listing details provided by Google Maps.</p>}
           {canSalesWrite && <form className="mt-5 grid gap-4 sm:grid-cols-2" onSubmit={updateContact}>{['first_name', 'last_name', 'job_title', 'email', 'phone', 'whatsapp', 'data_source', 'timezone', 'notes'].map((key) => <Field key={key} label={key === 'data_source' ? 'Independent source of contact details' : key.replace('_', ' ')} value={contactForm[key] || ''} onChange={(v) => setContactForm({ ...contactForm, [key]: v })} required={key === 'first_name' && selected.contact_type !== 'business'} />)}<label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={!!contactForm.consent} onChange={(e) => setContactForm({ ...contactForm, consent: e.target.checked })} /> Email outreach consent recorded</label><ConsentFields form={contactForm} setForm={setContactForm} /><button className="btn btn-primary sm:col-span-2">Save contact</button></form>}
         </div>
         {canSalesWrite && <QuickOutreach key={`contact-${selected.id}`} contact={selected} company={selected.company} livePlace={selected.live_place} notify={notify} canWrite={canSalesWrite} />}

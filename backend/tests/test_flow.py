@@ -106,6 +106,11 @@ def google(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, json={"error": {"message": "temporary failure"}})
     if pid == "MAL":
         return httpx.Response(200, text="not json")
+    if pid.startswith("COMPANY25-"):
+        number = int(pid.rsplit("-", 1)[-1])
+        return httpx.Response(200, json={"id": pid, "displayName": {"text": f"Live Company {number:02d}"},
+                                          "formattedAddress": f"{number} Test Street, Bengaluru",
+                                          "businessStatus": "OPERATIONAL"})
     if pid in PLACES:
         return httpx.Response(200, json=PLACES[pid])
     return httpx.Response(404, json={"error": {"message": "gone"}})
@@ -551,6 +556,113 @@ def test_saved_export_joins_independent_company_and_multiple_contacts(logged_in)
     assert sheet.cell(2, COLUMNS.index("Business Phone Number") + 1).data_type == "s"
     assert sheet.cell(2, COLUMNS.index("Rating (independent source)") + 1).value == 4.2
     assert sheet.cell(2, COLUMNS.index("Reviews Count (independent source)") + 1).value == 35
+
+
+def test_existing_place_company_resolves_exact_authorized_import_without_copying_google(logged_in):
+    saved = logged_in.post("/api/leads", json={"place_ids": ["SWAMI"]}).json()["records"][0]
+    company = logged_in.post("/api/crm/companies/from-place", json={"place_id": "SWAMI"}).json()
+    with SessionLocal() as db:
+        dataset = ImportDataset(provider="authorized_import", name="Client directory", source_label="RDS licensed directory",
+                                imported_by="admin", rights_statement="Independent storage and export rights",
+                                storage_permitted=True, export_permitted=True, outreach_permitted=False)
+        db.add(dataset)
+        db.flush()
+        db.add(ImportedBusiness(dataset_id=dataset.id, source_row=2, identity_key="owned:swami",
+                                company_id=company["id"], name="Independent Dental Studio", phone="086682 28045",
+                                website="https://independent.example", website_status="listed",
+                                category="Dental clinic", address="12 Independent Road", city="Nagpur",
+                                state="Maharashtra", country="India", rating=4.7, reviews_count=78,
+                                operating_status="OPERATIONAL"))
+        # A coincidentally similar name must never be matched without an exact ID.
+        db.add(ImportedBusiness(dataset_id=dataset.id, source_row=3, identity_key="owned:other",
+                                name="Independent Dental Studio", phone="9999999999", city="Nagpur"))
+        db.commit()
+    page = logged_in.get("/api/leads?limit=25").json()
+    assert page["items"][0]["authorized_details"]["name"] == "Independent Dental Studio"
+    assert logged_in.get("/api/leads?q=Independent%20Dental").json()["total"] == 1
+    assert _export_csv(logged_in, scope="saved", q="Independent Dental")[0][0]["Business Name"] == "Independent Dental Studio"
+    workspace = logged_in.get("/api/crm/workspace?limit=25").json()
+    assert workspace["items"][0]["authorized_details"]["name"] == "Independent Dental Studio"
+    assert logged_in.get("/api/crm/workspace?q=Independent").json()["total"] == 1
+    assert _export_csv(logged_in, scope="companies", q="Independent")[0][0]["Business Name"] == "Independent Dental Studio"
+    profile = logged_in.get(f"/api/crm/companies/{company['id']}").json()
+    assert profile["resolved_details"]["name"]["value"] == "Independent Dental Studio"
+    assert profile["resolved_details"]["name"]["exportable"] is True
+    assert profile["outreach_name"] == ""  # Export rights do not imply outreach rights.
+    template = next(item for item in logged_in.get("/api/crm/templates").json()
+                    if item["name"] == "Website Development Introduction")
+    generic = logged_in.post("/api/crm/templates/preview", json={"company_id": company["id"],
+                                                                    "template_id": template["id"]}).json()
+    assert "Independent Dental Studio" not in generic["subject"]
+    with SessionLocal() as db:
+        record = db.scalar(select(ImportDataset).where(ImportDataset.name == "Client directory"))
+        record.outreach_permitted = True
+        db.commit()
+    personalized = logged_in.post("/api/crm/templates/preview", json={"company_id": company["id"],
+                                                                         "template_id": template["id"]}).json()
+    assert "Independent Dental Studio" in personalized["subject"]
+    assert "Hello Independent Dental Studio Team" in personalized["body"]
+    contact = logged_in.post("/api/crm/contacts", json={"company_id": company["id"],
+                                                          "first_name": "Ravi", "email": "ravi@independent.example"}).json()
+    contact_profile = logged_in.get(f"/api/crm/contacts/{contact['id']}").json()
+    assert contact_profile["company"]["display_name"] == "Independent Dental Studio"
+    assert contact_profile["company"]["outreach_name"] == "Independent Dental Studio"
+    rows, response = _export_csv(logged_in, scope="saved_selected", lead_ids=[saved["lead_id"]])
+    assert response.headers["x-export-count"] == "1"
+    row = rows[0]
+    assert row["Business Name"] == "Independent Dental Studio"
+    assert row["Contact Number"] == "086682 28045"
+    assert row["Website URL"] == "https://independent.example"
+    assert row["Full Address"] == "12 Independent Road"
+    assert (row["City"], row["State / Region"], row["Country"]) == ("Nagpur", "Maharashtra", "India")
+    assert (row["Rating"], row["Reviews Count"]) == ("4.7", "78")
+    sources = json.loads(row["Business Field Sources"])
+    assert sources["name"]["provider"] == "RDS licensed directory"
+    workbook = load_workbook(io.BytesIO(logged_in.post("/api/export", json={"format": "xlsx", "scope": "saved_selected",
+                                                                               "lead_ids": [saved["lead_id"]]}).content)).active
+    assert workbook.cell(2, COLUMNS.index("Business Name") + 1).value == "Independent Dental Studio"
+    assert workbook.cell(2, COLUMNS.index("Contact Number") + 1).value == "086682 28045"
+    assert workbook.cell(2, COLUMNS.index("Rating") + 1).value == 4.7
+    assert workbook.cell(2, COLUMNS.index("Website URL") + 1).hyperlink.target == "https://independent.example"
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count()).select_from(Company)) == 1
+        assert db.get(Company, company["id"]).name == ""  # Resolution never persists Google or import data implicitly.
+
+
+def test_saved_export_matches_only_exact_place_id_and_respects_source_rights(logged_in):
+    logged_in.post("/api/leads", json={"place_ids": ["A1", "B2"]})
+    with SessionLocal() as db:
+        allowed = ImportDataset(provider="authorized_import", name="Allowed", source_label="Owned spreadsheet",
+                                imported_by="admin", rights_statement="Owned and exportable",
+                                storage_permitted=True, export_permitted=True, outreach_permitted=False)
+        restricted = ImportDataset(provider="authorized_import", name="Restricted", source_label="Restricted spreadsheet",
+                                   imported_by="admin", rights_statement="No export permission",
+                                   storage_permitted=True, export_permitted=False, outreach_permitted=False)
+        db.add_all([allowed, restricted]); db.flush()
+        db.add_all([
+            ImportedBusiness(dataset_id=allowed.id, source_row=2, identity_key="a1", place_id="A1",
+                             name="Owned A1", phone="+91 1234567890", address="One Road"),
+            ImportedBusiness(dataset_id=restricted.id, source_row=2, identity_key="b2", place_id="B2",
+                             name="Restricted B2", phone="9999999999"),
+        ]); db.commit()
+    rows, _ = _export_csv(logged_in, scope="saved")
+    by_place = {row["Google Place ID"]: row for row in rows}
+    assert by_place["A1"]["Business Name"] == "Owned A1"
+    assert by_place["B2"]["Business Name"] == "" and by_place["B2"]["Contact Number"] == ""
+    preview = logged_in.post("/api/export/preview", json={"scope": "saved", "format": "csv"}).json()
+    assert (preview["total"], preview["with_business_name"], preview["identifier_only"]) == (2, 1, 1)
+
+
+def test_companies_filtered_export_matches_workspace_filters(logged_in):
+    for name, category, city, status in (("Alpha", "Dental", "Nagpur", "Interested"),
+                                        ("Beta", "Salon", "Mumbai", "New")):
+        created = logged_in.post("/api/crm/companies", json={"name": name, "category": category, "city": city,
+                                                               "profile_data_source": "RDS client intake"}).json()
+        assert logged_in.patch(f"/api/crm/workspace/{created['id']}/status", json={"sales_status": status}).status_code == 200
+    params = "category=Dental&city=Nagpur&sales_status=Interested"
+    workspace = logged_in.get(f"/api/crm/workspace?{params}").json()
+    rows, _ = _export_csv(logged_in, scope="companies", category="Dental", city="Nagpur", sales_status="Interested")
+    assert workspace["total"] == len(rows) == 1 and rows[0]["Business Name"] == "Alpha"
 
 
 def test_export_filters_selected_records_and_pagination_without_google_hydration(logged_in):
@@ -1621,4 +1733,42 @@ def test_contact_workspace_pagination_and_partial_live_details(logged_in):
     assert by_id[linked_ids[0]]["place"]["name"] and not by_id[linked_ids[0]]["error"]
     assert by_id[linked_ids[1]]["error_status"] == 502
     assert by_id[linked_ids[2]]["place"] is None and not by_id[linked_ids[2]]["error"]
+    partial = logged_in.post("/api/crm/workspace/live", json={"company_ids": [linked_ids[0], 999999]})
+    assert partial.status_code == 200
+    assert [item["id"] for item in partial.json()["items"]] == [linked_ids[0]]
     assert logged_in.post("/api/crm/workspace/live", json={"company_ids": list(range(11))}).status_code == 422
+
+
+def test_existing_25_unnamed_companies_resolve_all_visible_batches_without_persistence(logged_in):
+    with SessionLocal() as db:
+        rows = [Company(place_id=f"COMPANY25-{number}", name="", assigned_to="admin",
+                        source="Google Maps Place ID", crm_saved=True) for number in range(1, 26)]
+        db.add_all(rows)
+        db.add(Company(name="Manually Named Company", profile_data_source="RDS intake form",
+                       assigned_to="admin", source="manual", crm_saved=True))
+        db.commit()
+        expected = {row.id: (row.place_id, f"Live Company {int(row.place_id.rsplit('-', 1)[-1]):02d}")
+                    for row in rows}
+        original_count = db.scalar(select(func.count()).select_from(Company))
+    page = logged_in.get("/api/crm/workspace?limit=25&sort=oldest").json()
+    assert page["total"] == 26 and len(page["items"]) == 25
+    assert all(row["name"] == "" and row["id"] in expected for row in page["items"])
+    observed = {}
+    sizes = []
+    for start in range(0, 25, 10):
+        group = page["items"][start:start + 10]
+        sizes.append(len(group))
+        response = logged_in.post("/api/crm/workspace/live", json={"company_ids": [row["id"] for row in group]})
+        assert response.status_code == 200, response.text
+        for item in response.json()["items"]:
+            observed[item["id"]] = (item["requested_place_id"], item["place"]["name"])
+    assert sizes == [10, 10, 5]
+    assert observed == expected
+    assert len(urls) == 25
+    reopened = logged_in.get("/api/crm/workspace?limit=25&sort=oldest").json()
+    assert [row["id"] for row in reopened["items"]] == [row["id"] for row in page["items"]]
+    manual = logged_in.get("/api/crm/workspace?limit=25&offset=25&sort=oldest").json()["items"][0]
+    assert manual["authorized_details"]["name"] == "Manually Named Company"
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count()).select_from(Company)) == original_count
+        assert all(db.get(Company, company_id).name == "" for company_id in expected)

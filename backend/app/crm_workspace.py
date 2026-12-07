@@ -11,9 +11,10 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from .auth import require_user
+from .business_details import authorized_import_filter, authorized_import_matches, exportable_business_details
 from .crm import WRITE_ROLES, _allow, _log, _out, _visible_company, actor
 from .db import get_db
-from .models import Activity, Company, Contact, CRMTask, Deal, EmailMessage, Engagement, PipelineStage, QualifiedLead, WhatsAppMessage
+from .models import Activity, Company, Contact, CRMTask, Deal, EmailMessage, Engagement, ImportedBusiness, PipelineStage, QualifiedLead, WhatsAppMessage
 from .places import PlacesError
 
 router = APIRouter(prefix="/api/crm", dependencies=[Depends(require_user)])
@@ -73,11 +74,18 @@ def workspace(
         contact_match = select(Contact.id).where(Contact.company_id == Company.id,
             or_(Contact.first_name.ilike(needle), Contact.last_name.ilike(needle), Contact.email.ilike(needle), Contact.phone.ilike(needle))).correlate(Company).exists()
         stmt = stmt.where(or_(Company.name.ilike(needle), Company.phone.ilike(needle),
-                              Company.email.ilike(needle), Company.place_id.ilike(needle), contact_match))
+                              Company.email.ilike(needle), Company.place_id.ilike(needle), contact_match,
+                              authorized_import_filter(ImportedBusiness.name.ilike(needle),
+                                                       ImportedBusiness.phone.ilike(needle),
+                                                       ImportedBusiness.email.ilike(needle))))
     if category.strip():
-        stmt = stmt.where(or_(Company.category.ilike(f"%{category.strip()}%"), Company.industry.ilike(f"%{category.strip()}%")))
+        category_needle = f"%{category.strip()}%"
+        stmt = stmt.where(or_(Company.category.ilike(category_needle), Company.industry.ilike(category_needle),
+                              authorized_import_filter(ImportedBusiness.category.ilike(category_needle))))
     if city.strip():
-        stmt = stmt.where(Company.city.ilike(f"%{city.strip()}%"))
+        city_needle = f"%{city.strip()}%"
+        stmt = stmt.where(or_(Company.city.ilike(city_needle),
+                              authorized_import_filter(ImportedBusiness.city.ilike(city_needle))))
     if sales_status:
         if sales_status not in SALES_STATUSES:
             raise HTTPException(422, "Unknown sales status.")
@@ -124,6 +132,8 @@ def workspace(
     ids = [row.id for row in rows]
     if not ids:
         return {"total": total, "items": [], "limit": limit, "offset": offset}
+    imported_by_company, imported_by_place = authorized_import_matches(
+        db, set(ids), {row.place_id for row in rows if row.place_id})
     contacts = defaultdict(list)
     for contact in db.scalars(select(Contact).where(Contact.company_id.in_(ids)).order_by(Contact.id)):
         contacts[contact.company_id].append(contact)
@@ -155,6 +165,8 @@ def workspace(
                 last[company_id] = moment
     items = []
     for row in rows:
+        imported = imported_by_company.get(row.id) or imported_by_place.get(row.place_id)
+        authorized = exportable_business_details(row, *(imported or (None, None)))
         people = [c for c in contacts[row.id] if c.contact_type == "person"]
         business = next((c for c in contacts[row.id] if c.contact_type == "business"), None)
         primary = people[0] if len(people) == 1 else business if not people else None
@@ -162,6 +174,8 @@ def workspace(
         call = manual.get((row.id, "phone_call"))
         provider_message = provider.get(row.id)
         items.append({**_out(row),
+            "authorized_details": {key: detail["value"] for key, detail in authorized.items()},
+            "authorized_sources": {key: detail["source"] for key, detail in authorized.items() if detail["source"]},
             "contact_id": primary.id if primary else None,
             "contact_name": f"{primary.first_name} {primary.last_name}".strip() if primary and primary.contact_type == "person" else "",
             "contact_count": len(people),
@@ -194,8 +208,14 @@ async def workspace_live(body: LiveCompaniesIn, request: Request, user: dict = D
     ids = list(dict.fromkeys(body.company_ids))
     rows = []
     for company_id in ids:
-        row = _visible_company(db, company_id, user)
-        rows.append(row)
+        try:
+            rows.append(_visible_company(db, company_id, user))
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            # A deleted or no-longer-visible row must not block its siblings.
+            # The client marks the missing ID as failed and can refresh the page.
+            continue
     async def lookup(row: Company):
         if not row.place_id:
             return None

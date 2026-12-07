@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .auth import password_hash, require_user
-from .business_details import apply_authorized_enrichment, authorized_company_name, independent_source, resolve_business_details
+from .business_details import apply_authorized_enrichment, authorized_company_name, authorized_import_matches, independent_source, resolve_business_details
 from .config import get_settings
 from .db import get_db
 from .models import Activity, Company, Contact, CRMTask, CRMUser, Deal, EmailMessage, Engagement, Lead, PipelineStage
@@ -476,6 +476,9 @@ def place_crm_status(place_id: str = Query(min_length=1, max_length=255), user: 
 @router.get("/companies/{company_id}")
 async def company_detail(company_id: int, request: Request, include_live: bool = True, user: dict = Depends(actor), db: Session = Depends(get_db)):
     row = _visible_company(db, company_id, user)
+    imported_by_company, imported_by_place = authorized_import_matches(
+        db, {row.id}, {row.place_id} if row.place_id else set())
+    imported = imported_by_company.get(row.id) or imported_by_place.get(row.place_id)
     live_place = None
     live_error = None
     if row.place_id and include_live:
@@ -489,8 +492,8 @@ async def company_detail(company_id: int, request: Request, include_live: bool =
         "lead_id": lead.id if lead else None,
         "live_place": live_place,
         "live_error": live_error,
-        "resolved_details": resolve_business_details(row, live_place),
-        "outreach_name": authorized_company_name(row),
+        "resolved_details": resolve_business_details(row, live_place, *(imported or (None, None))),
+        "outreach_name": authorized_company_name(row) or (imported[0].name if imported and imported[1].outreach_permitted else ""),
         "contacts": [_out(r) for r in db.scalars(select(Contact).where(Contact.company_id == row.id).order_by(Contact.created_at.desc()))],
         "deals": [_out(r) for r in db.scalars(select(Deal).where(Deal.company_id == row.id).order_by(Deal.created_at.desc()))],
         "tasks": [_out(r) for r in db.scalars(select(CRMTask).where(CRMTask.company_id == row.id).order_by(CRMTask.created_at.desc()))],
@@ -615,6 +618,13 @@ async def contact_detail(contact_id: int, request: Request, user: dict = Depends
     elif user["role"] == "sales_executive" and row.assigned_to != user["username"]:
         raise HTTPException(404, "Contact not found.")
     company = db.get(Company, row.company_id) if row.company_id else None
+    imported = None
+    if company:
+        by_company, by_place = authorized_import_matches(
+            db, {company.id}, {company.place_id} if company.place_id else set())
+        imported = by_company.get(company.id) or by_place.get(company.place_id)
+    display_name = resolve_business_details(company, None, *(imported or (None, None)))["name"]["value"] if company else ""
+    outreach_name = authorized_company_name(company) or (imported[0].name if imported and imported[1].outreach_permitted else "")
     live_place = None
     if company and company.place_id:
         try:
@@ -623,7 +633,7 @@ async def contact_detail(contact_id: int, request: Request, user: dict = Depends
             pass
     return {
         **_out(row),
-        "company": {**_out(company), "outreach_name": authorized_company_name(company)} if company else None,
+        "company": {**_out(company), "display_name": display_name, "outreach_name": outreach_name} if company else None,
         "live_place": live_place,
         "lead_id": db.scalar(select(Lead.id).where(Lead.contact_id == row.id)),
         "deals": [_out(r) for r in db.scalars(select(Deal).where(Deal.contact_id == row.id))],

@@ -91,10 +91,15 @@ export default function Saved({ notify, onChanged, onAddToCRM, canDelete = false
 
   const rows = useMemo(() => data.items.map((it) => ({
     key: it.place_id, id: it.id, company_id: it.company_id, notes: it.notes, stale: !!it.stale, error: it.error,
-    place_id: it.place_id, details_status: it.details_status || 'loading', details_pending: it.details_status === 'loading', name: it.place?.name || it.company_name || '', phone: it.place?.phone || '', phone_tel: it.place?.phone_tel || '',
-    website: it.place?.website || '', website_availability: it.place?.website_availability || 'unknown',
-    rating: it.place?.rating ?? null, review_count: it.place?.review_count ?? null, business_status: it.place?.business_status || 'UNKNOWN',
-    address: it.place?.address || '',
+    place_id: it.place_id, details_status: it.details_status || 'loading', details_pending: it.details_status === 'loading',
+    name: it.authorized_details?.name || it.place?.name || '',
+    phone: it.authorized_details?.phone || it.place?.phone || '', phone_tel: it.place?.phone_tel || '',
+    website: it.authorized_details?.website || it.place?.website || '',
+    website_availability: it.authorized_details?.website ? 'has_website' : it.authorized_details?.website_status === 'not_listed' ? 'no_website_reported' : it.place?.website_availability || 'unknown',
+    rating: it.authorized_details?.rating ?? it.place?.rating ?? null,
+    review_count: it.authorized_details?.reviews_count ?? it.place?.review_count ?? null,
+    business_status: it.authorized_details?.operating_status?.toUpperCase() || it.place?.business_status || 'UNKNOWN',
+    address: it.authorized_details?.address || it.place?.address || '',
     maps_url: it.place?.maps_url || `https://www.google.com/maps/search/?api=1&query=Google&query_place_id=${encodeURIComponent(it.place_id)}`,
   })), [data]);
 

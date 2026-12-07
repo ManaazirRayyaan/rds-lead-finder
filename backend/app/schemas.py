@@ -82,5 +82,8 @@ class ExportRequest(BaseModel):
     campaign_id: int = Field(default=0, ge=0)
     business_ids: list[Annotated[int, Field(ge=1)]] = Field(default_factory=list, max_length=500)
     q: str = Field(default="", max_length=200)
+    category: str = Field(default="", max_length=150)
+    city: str = Field(default="", max_length=100)
+    sales_status: str = Field(default="", max_length=40)
     website_status: Literal["all", "listed", "not_listed", "unknown"] = "all"
     label: str = Field(default="", max_length=120)

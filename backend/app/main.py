@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from . import export as exporter
+from .business_details import authorized_import_matches, authorized_saved_import_filter, exportable_business_details
 from .auth import (
     authenticate,
     check_login_limit,
@@ -38,7 +39,7 @@ from .crm_import import router as crm_import_router
 from .crm_workspace import router as crm_workspace_router
 from .overture import router as overture_router
 from .db import SessionLocal, get_db
-from .models import Company, Lead
+from .models import Company, ImportedBusiness, Lead
 from .places import PlacesClient, PlacesError
 from .schemas import BulkDelete, ExportRequest, LeadDetailsRequest, LeadOut, LoginRequest, NotesUpdate, SaveRequest, SearchRequest
 
@@ -227,18 +228,30 @@ def list_leads(
         needle = f"%{q.strip()}%"
         stmt = stmt.where(or_(Lead.notes.ilike(needle), Company.name.ilike(needle),
                               Company.email.ilike(needle), Company.city.ilike(needle),
-                              Company.tags.ilike(needle), Lead.place_id.ilike(needle)))
+                              Company.tags.ilike(needle), Lead.place_id.ilike(needle),
+                              authorized_saved_import_filter(ImportedBusiness.name.ilike(needle),
+                                                             ImportedBusiness.phone.ilike(needle),
+                                                             ImportedBusiness.city.ilike(needle))))
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     rows = db.execute(
-        stmt.with_only_columns(Lead, Company.name, Company.crm_saved)
+        stmt.with_only_columns(Lead, Company)
         .order_by(Lead.created_at.desc(), Lead.id.desc()).offset(offset).limit(limit)
     ).all()
+    imported_by_company, imported_by_place = authorized_import_matches(
+        db, {company.id for _, company in rows if company and company.crm_saved},
+        {lead.place_id for lead, _ in rows},
+    )
     items = []
-    for row, company_name, crm_saved in rows:
+    for row, company in rows:
         item = LeadOut.model_validate(row).model_dump(mode="json")
-        item["company_id"] = row.company_id if crm_saved else None
+        linked = company if company and company.crm_saved else None
+        imported = (imported_by_company.get(linked.id) if linked else None) or imported_by_place.get(row.place_id)
+        resolved = exportable_business_details(linked, *(imported or (None, None)))
+        item["authorized_details"] = {key: detail["value"] for key, detail in resolved.items()}
+        item["authorized_sources"] = {key: detail["source"] for key, detail in resolved.items() if detail["source"]}
+        item["company_id"] = row.company_id if linked else None
         item["is_saved_to_crm"] = item["company_id"] is not None
-        item["company_name"] = company_name if crm_saved else ""
+        item["company_name"] = resolved["name"]["value"] or ""
         items.append(item)
     logger.info("saved_leads_page db_ms=%.1f total=%s returned=%s", (perf_counter() - started) * 1000, total, len(items))
     return {"total": total, "items": items}
@@ -326,6 +339,7 @@ def export(body: ExportRequest, user: dict = Depends(actor), db: Session = Depen
             db, scope=body.scope, user=user, place_ids=body.place_ids, lead_ids=body.lead_ids,
             company_ids=body.company_ids, contact_ids=body.contact_ids, q=body.q,
             campaign_id=body.campaign_id, business_ids=body.business_ids, website_status=body.website_status,
+            category=body.category, city=body.city, sales_status=body.sales_status,
         )
     except ValueError as exc:
         raise HTTPException(413, str(exc)) from exc
@@ -356,6 +370,7 @@ def export_preview(body: ExportRequest, user: dict = Depends(actor), db: Session
             db, scope=body.scope, user=user, place_ids=body.place_ids, lead_ids=body.lead_ids,
             company_ids=body.company_ids, contact_ids=body.contact_ids, q=body.q,
             campaign_id=body.campaign_id, business_ids=body.business_ids, website_status=body.website_status,
+            category=body.category, city=body.city, sales_status=body.sales_status,
         )
     except ValueError as exc:
         raise HTTPException(413, str(exc)) from exc

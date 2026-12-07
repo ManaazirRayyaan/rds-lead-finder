@@ -56,7 +56,7 @@ export default function ExportMenu({ scopes, notify, note = 'Only CRM-entered de
     return () => { removeEventListener('pointerdown', close); removeEventListener('keydown', esc); };
   }, [open]);
 
-  const payload = (s, format) => ({ format, scope: s.scope, place_ids: s.place_ids || [], lead_ids: s.lead_ids || [], company_ids: s.company_ids || [], contact_ids: s.contact_ids || [], business_ids: s.business_ids || [], campaign_id: s.campaign_id || 0, q: s.q || '', website_status: s.website_status || 'all', label: s.labelHint || s.label });
+  const payload = (s, format) => ({ format, scope: s.scope, place_ids: s.place_ids || [], lead_ids: s.lead_ids || [], company_ids: s.company_ids || [], contact_ids: s.contact_ids || [], business_ids: s.business_ids || [], campaign_id: s.campaign_id || 0, q: s.q || '', category: s.category || '', city: s.city || '', sales_status: s.sales_status || '', website_status: s.website_status || 'all', label: s.labelHint || s.label });
   const prepare = async (s, format) => {
     setBusy(true);
     setStatus('Checking exportable fields…');
@@ -112,7 +112,7 @@ export default function ExportMenu({ scopes, notify, note = 'Only CRM-entered de
           <h2 className="text-lg font-semibold">Review {pending.format === 'csv' ? 'CSV' : 'Excel'} export</h2>
           <p className="text-sm text-muted">{pending.s.label}: {pending.stats.total} record{pending.stats.total === 1 ? '' : 's'}</p>
           <dl className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-2 text-sm">
-            {[["With contact information", pending.stats.with_exportable_contact], ["With website", pending.stats.with_website], ["With exportable rating", pending.stats.with_exportable_rating], ["Missing core fields", pending.stats.with_missing_core_fields], ["Place ID only / source restricted", pending.stats.identifier_only]].map(([label, value]) => <div className="contents" key={label}><dt className="text-muted">{label}</dt><dd className="text-right font-medium">{value}</dd></div>)}
+            {[["With business name", pending.stats.with_business_name], ["With phone number", pending.stats.with_phone], ["With website", pending.stats.with_website], ["With full address", pending.stats.with_address], ["With exportable rating", pending.stats.with_exportable_rating], ["Missing core fields", pending.stats.with_missing_core_fields], ["Place ID only / source restricted", pending.stats.identifier_only]].map(([label, value]) => <div className="contents" key={label}><dt className="text-muted">{label}</dt><dd className="text-right font-medium">{value}</dd></div>)}
           </dl>
           <p className="text-xs leading-relaxed text-muted">{pending.stats.note}</p>
           <div className="flex flex-wrap justify-end gap-2"><button type="button" className="btn" onClick={() => setPending(null)}>Cancel</button><button type="button" className="btn btn-primary" disabled={busy || !pending.stats.total} onClick={() => run(pending.s, pending.format)}>{busy ? 'Downloading…' : 'Download file'}</button></div>
